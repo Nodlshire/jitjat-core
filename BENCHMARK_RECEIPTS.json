@@ -1,68 +1,39 @@
 {
-  "suite_name": "JITJAT Master Scientific Hardening & 5-Vector Forensic Torture Suite",
+  "benchmark": "JITJAT v2.0.0 Michelangelo Benchmark",
   "status": "PASS",
   "system_telemetry": {
-    "cpu_model": "Intel(R) Core(TM) i5-6400T CPU @ 2.20GHz",
-    "ram_total_kb": 12120264,
-    "ram_human": "11.56 GB",
-    "kernel_release": "7.2.5-100.fc43.x86_64",
-    "os_platform": "Linux-7.2.5-100.fc43.x86_64-x86_64-with-glibc2.42",
-    "sqlite_version": "3.50.2",
+    "cpu_model": "11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz",
+    "ram_human": "15.39 GB",
+    "os_platform": "Linux-7.1.13-200.fc44.x86_64-x86_64-with-glibc2.43",
+    "sqlite_version": "3.51.2",
     "python_version": "3.14.7",
-    "timestamp_utc": "2026-10-20T06:49:29.140399+00:00"
+    "timestamp_utc": "2026-12-08T01:50:03.709657+00:00"
   },
-  "vector_1_scale_and_cyclic_topology": {
-    "status": "PASS",
-    "nodes_inserted": 100008,
-    "edges_inserted": 300008,
-    "cycle_3hop_nodes": 3,
-    "cycle_5hop_nodes": 5,
-    "traversal_samples": 1000,
-    "latency_avg_ms": 0.2271,
-    "latency_p50_ms": 0.2207,
-    "latency_p95_ms": 0.2744,
-    "latency_p99_ms": 0.3072,
+  "workload": {
+    "flat_skill_files": 20,
+    "nodes_ingested": 60,
+    "edges_ingested": 40,
+    "active_nodes": 60,
+    "active_edges": 40,
+    "iterations": 1000
+  },
+  "latency_ms": {
+    "avg": 0.8021,
+    "p50": 0.7585,
+    "p95": 1.1824,
+    "p99": 1.315,
     "sla_target_ms": 2.5,
     "sla_met": true
   },
-  "vector_2_multithreaded_concurrency": {
-    "status": "PASS",
-    "duration_seconds": 5.09,
-    "reader_threads": 16,
-    "writer_threads": 4,
-    "total_read_operations": 5616,
-    "total_write_operations": 4145,
-    "total_operations": 9761,
-    "read_throughput_ops_sec": 1103.8,
-    "write_throughput_ops_sec": 814.7,
-    "aggregate_throughput_ops_sec": 1918.5,
-    "sqlite_busy_errors": 0
+  "token_budget": {
+    "flat_markdown_tokens_at_rest": 2780,
+    "jitjat_tokens_at_rest": 0,
+    "jitjat_active_capsule_tokens": 350,
+    "michelangelo_cap_tokens": 350,
+    "active_turn_reduction_pct": 87.41
   },
-  "vector_3_cold_vs_warm_mmap": {
-    "status": "PASS",
-    "cold_first_touch_ms": 0.1094,
-    "warm_samples": 5000,
-    "warm_avg_ms": 0.0161,
-    "warm_mmap_p50_ms": 0.0129,
-    "warm_mmap_p95_ms": 0.0279,
-    "warm_mmap_p99_ms": 0.0463,
-    "mmap_acceleration_factor": 8.47
-  },
-  "vector_4_hebbian_boundary_and_determinism": {
-    "status": "PASS",
-    "ltp_iterations": 1000,
-    "ltp_clamped_weight": 1000000,
-    "ltd_iterations": 1000,
-    "ltd_clamped_weight": 0,
-    "integer_type_enforced": true,
-    "float_drift_detected": false
-  },
-  "vector_5_sigkill_crash_recovery": {
-    "status": "PASS",
-    "signal_sent": "SIGKILL (kill -9)",
-    "integrity_check_result": "ok",
-    "recovered_atomic_nodes": 900,
-    "page_corruption_detected": false,
-    "acid_wal_durability": "GUARANTEED"
+  "ephemeral_shm": {
+    "mounted_during_call": true,
+    "residual_bytes_after_unlink": 0
   }
 }

@@ -1,25 +1,42 @@
-"""
-JITJAT Core v2.0: Elastic Neuro-Symbolic Agent Memory, Wisdom Compaction & Compound Archetypes
-License: Apache 2.0 (Open-Source Engine — Zero Proprietary ERP IP)
+"""JITJAT Michelangelo Capsule & Volatile /dev/shm Lifecycle.
+
+Provides:
+1. Strict <= 350-token (<= 1,400-char) capsule clamping.
+2. Three-tier progressive hydration (Tier 1 index, Tier 2 slice, Tier 3 capsule).
+3. Context-managed volatile /dev/shm capsule mounting with guaranteed post-execution unlink().
+4. Two-way elastic JAT/JIT compaction and compound archetype recording.
 """
 
-import os
-import json
-import time
-import sqlite3
+from __future__ import annotations
+
 import hashlib
+import json
+import sqlite3
 import tempfile
-from pathlib import Path
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
+
+from .bootstrap import configure_connection
+
+MICHELANGELO_MAX_TOKENS = 350
+MICHELANGELO_MAX_CHARS = 1400
+
+
+class CapsuleBudgetError(ValueError):
+    """Raised when a capsule or hydration request violates budget invariants."""
 
 
 @dataclass
 class FacultyManifest:
+    """Descriptor for registering an elastic cognitive faculty."""
+
     faculty_id: str
     domain: str
     symbol_name: str
-    category: str = "EXECUTION_KERNEL"  # UTILITY, EXECUTION_KERNEL, INVARIANT_GUARD
+    category: str = "EXECUTION_KERNEL"
     initial_jat_ratio: int = 25
     affordance: str = ""
     wisdom_heuristics: List[str] = field(default_factory=list)
@@ -27,27 +44,41 @@ class FacultyManifest:
     procedural_jit_payload: str = ""
 
 
+def clamp_to_michelangelo(text: str, max_tokens: int = MICHELANGELO_MAX_TOKENS) -> str:
+    """Clamp text strictly to <= max_tokens (4 chars/token heuristic, <= 1,400 chars)."""
+    max_chars = min(MICHELANGELO_MAX_CHARS, max_tokens * 4)
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[:max_chars]
+    return text[: max_chars - 3].rstrip() + "..."
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimate token count using deterministic 4-chars-per-token upper bound."""
+    if not text:
+        return 0
+    return (len(text) + 3) // 4
+
+
 class ElasticJitJatCortex:
-    """
-    In-Memory / WAL SQLite Hypergraph with Two-Way Elastic JAT/JIT Compaction,
-    Wisdom Distillation, and Automatic Compound Archetype Discovery.
-    """
+    """SQLite WAL cortex with 3-tier hydration, /dev/shm capsules, and two-way elasticity."""
 
     FLOORS = {"UTILITY": 5, "EXECUTION_KERNEL": 10, "INVARIANT_GUARD": 18}
     CEILINGS = {"UTILITY": 25, "EXECUTION_KERNEL": 35, "INVARIANT_GUARD": 40}
 
-    def __init__(self, db_path: str = ":memory:", shm_dir: Optional[str] = None):
+    def __init__(self, db_path: str = ":memory:", shm_dir: Optional[str] = None) -> None:
         self.db_path = db_path
-        self.conn = sqlite3.connect(db_path)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode = WAL;")
+        self.conn = sqlite3.connect(db_path, timeout=30.0)
+        configure_connection(self.conn)
         base_shm = Path("/dev/shm") if Path("/dev/shm").exists() else Path(tempfile.gettempdir())
-        self.shm_dir = Path(shm_dir) if shm_dir else (base_shm / "jitjat_oss_capsules")
+        self.shm_dir = Path(shm_dir) if shm_dir else (base_shm / "jitjat_capsules")
         self.shm_dir.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
     def _init_schema(self) -> None:
-        self.conn.executescript("""
+        self.conn.executescript(
+            """
             CREATE TABLE IF NOT EXISTS cortical_faculties (
                 faculty_id TEXT PRIMARY KEY,
                 domain TEXT NOT NULL,
@@ -60,9 +91,14 @@ class ElasticJitJatCortex:
                 hebbian_weight INTEGER DEFAULT 50000,
                 wisdom_json TEXT NOT NULL,
                 negative_invariants_json TEXT NOT NULL,
-                jit_capsule_path TEXT NOT NULL
+                procedural_payload TEXT NOT NULL DEFAULT '',
+                affordance TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0
             );
-            CREATE INDEX IF NOT EXISTS idx_oss_domain_sym ON cortical_faculties(domain, symbol_name);
+            CREATE INDEX IF NOT EXISTS idx_cortex_domain_sym
+                ON cortical_faculties(domain, symbol_name);
+            CREATE INDEX IF NOT EXISTS idx_cortex_updated
+                ON cortical_faculties(updated_at DESC);
 
             CREATE TABLE IF NOT EXISTS compound_archetypes (
                 archetype_id TEXT PRIMARY KEY,
@@ -71,36 +107,135 @@ class ElasticJitJatCortex:
                 adaptation_rules_json TEXT NOT NULL,
                 execution_count INTEGER DEFAULT 1
             );
-        """)
+            """
+        )
         self.conn.commit()
 
     def register_faculty(self, manifest: FacultyManifest) -> Dict[str, Any]:
-        capsule_path = self.shm_dir / f"{manifest.faculty_id}.jit.json"
-        capsule_data = {
-            "faculty_id": manifest.faculty_id,
-            "procedural_payload": manifest.procedural_jit_payload,
-            "affordance": manifest.affordance
-        }
-        capsule_path.write_text(json.dumps(capsule_data), encoding="utf-8")
-
-        self.conn.execute("""
+        """Register a faculty in SQLite cold storage with zero /dev/shm residue at rest."""
+        now = int(time.time())
+        self.conn.execute(
+            """
             INSERT OR REPLACE INTO cortical_faculties (
-                faculty_id, domain, symbol_name, category, jat_ratio_percent, maturity_stage,
-                wisdom_json, negative_invariants_json, jit_capsule_path
-            ) VALUES (?, ?, ?, ?, ?, 'NOVICE_CONSCIOUS', ?, ?, ?)
-        """, (
-            manifest.faculty_id, manifest.domain, manifest.symbol_name, manifest.category,
-            manifest.initial_jat_ratio, json.dumps(manifest.wisdom_heuristics),
-            json.dumps(manifest.negative_invariants), str(capsule_path)
-        ))
+                faculty_id, domain, symbol_name, category, jat_ratio_percent,
+                maturity_stage, wisdom_json, negative_invariants_json,
+                procedural_payload, affordance, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'NOVICE_CONSCIOUS', ?, ?, ?, ?, ?);
+            """,
+            (
+                manifest.faculty_id,
+                manifest.domain,
+                manifest.symbol_name,
+                manifest.category,
+                manifest.initial_jat_ratio,
+                json.dumps(manifest.wisdom_heuristics),
+                json.dumps(manifest.negative_invariants),
+                manifest.procedural_jit_payload,
+                manifest.affordance,
+                now,
+            ),
+        )
         self.conn.commit()
         return {"faculty_id": manifest.faculty_id, "jat_ratio": manifest.initial_jat_ratio}
 
-    def evolve_faculty(
-        self, faculty_id: str, succeeded: bool = True, learned_wisdom: Optional[str] = None, new_invariant: Optional[str] = None
+    @contextmanager
+    def mount_capsule(
+        self,
+        faculty_id: str,
+        max_tokens: int = MICHELANGELO_MAX_TOKENS,
+    ) -> Iterator[Path]:
+        """Mount a <= 350-token volatile capsule in /dev/shm and unlink it on exit."""
+        row = self.conn.execute(
+            "SELECT * FROM cortical_faculties WHERE faculty_id = ?;",
+            (faculty_id,),
+        ).fetchone()
+        if not row:
+            raise KeyError(f"Faculty {faculty_id} not registered")
+
+        wisdom = json.loads(row["wisdom_json"])
+        invariants = json.loads(row["negative_invariants_json"])
+        raw_body = "\n".join(
+            [
+                f"[{row['domain']}::{row['symbol_name']}] {row['affordance']}".strip(),
+                *[f"INV: {inv}" for inv in invariants],
+                *[f"WISDOM: {w}" for w in wisdom],
+                row["procedural_payload"],
+            ]
+        ).strip()
+
+        clamped_text = clamp_to_michelangelo(raw_body, max_tokens=max_tokens)
+        payload = {
+            "faculty_id": faculty_id,
+            "estimated_tokens": estimate_tokens(clamped_text),
+            "capsule_text": clamped_text,
+        }
+        capsule_path = self.shm_dir / f"{faculty_id}.{int(time.time_ns())}.jit.json"
+        capsule_path.write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            yield capsule_path
+        finally:
+            try:
+                capsule_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def tier1_index_search(self, domain: str, limit: int = 5) -> List[Dict[str, str]]:
+        """Tier 1: Sub-millisecond pointer lookup returning only IDs and symbols."""
+        rows = self.conn.execute(
+            """
+            SELECT faculty_id, domain, symbol_name, maturity_stage
+            FROM cortical_faculties
+            WHERE domain = ?
+            ORDER BY updated_at DESC
+            LIMIT ?;
+            """,
+            (domain, int(limit)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def tier2_timeline_slice(
+        self,
+        domain: str,
+        since_ts: int = 0,
+        limit: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """Tier 2: Bounded timeline slice without loading full procedural payloads."""
+        rows = self.conn.execute(
+            """
+            SELECT faculty_id, symbol_name, jat_ratio_percent, maturity_stage, updated_at
+            FROM cortical_faculties
+            WHERE domain = ? AND updated_at >= ?
+            ORDER BY updated_at DESC
+            LIMIT ?;
+            """,
+            (domain, int(since_ts), int(limit)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def tier3_hydrate_capsule(
+        self,
+        faculty_id: str,
+        max_tokens: int = MICHELANGELO_MAX_TOKENS,
     ) -> Dict[str, Any]:
-        cur = self.conn.cursor()
-        row = cur.execute("SELECT * FROM cortical_faculties WHERE faculty_id = ?", (faculty_id,)).fetchone()
+        """Tier 3: Surgical hydration clamped strictly to <= 350 tokens."""
+        t0 = time.perf_counter()
+        with self.mount_capsule(faculty_id, max_tokens=max_tokens) as capsule_path:
+            data = json.loads(capsule_path.read_text(encoding="utf-8"))
+        data["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 4)
+        return data
+
+    def evolve_faculty(
+        self,
+        faculty_id: str,
+        succeeded: bool = True,
+        learned_wisdom: Optional[str] = None,
+        new_invariant: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Apply two-way elastic compaction on success or re-expansion on failure."""
+        row = self.conn.execute(
+            "SELECT * FROM cortical_faculties WHERE faculty_id = ?;",
+            (faculty_id,),
+        ).fetchone()
         if not row:
             raise KeyError(f"Faculty {faculty_id} not registered")
 
@@ -119,7 +254,13 @@ class ElasticJitJatCortex:
             drop = max(1, int((exec_cnt // 5) * reliability))
             new_ratio = max(floor, old_ratio - drop)
 
-        stage = "MUSCLE_MEMORY_MASTER" if new_ratio <= 10 else ("VETERAN_REFLEX" if new_ratio <= 20 else "CONSOLIDATED")
+        if new_ratio <= 10:
+            stage = "MUSCLE_MEMORY_MASTER"
+        elif new_ratio <= 20:
+            stage = "VETERAN_REFLEX"
+        else:
+            stage = "CONSOLIDATED"
+
         wisdom = json.loads(row["wisdom_json"])
         invariants = json.loads(row["negative_invariants_json"])
 
@@ -129,50 +270,60 @@ class ElasticJitJatCortex:
             invariants.append(new_invariant)
 
         weight_delta = 5000 if succeeded else -25000
-        self.conn.execute("""
+        self.conn.execute(
+            """
             UPDATE cortical_faculties
-            SET jat_ratio_percent = ?, maturity_stage = ?, execution_count = ?, failure_count = ?,
-                hebbian_weight = hebbian_weight + ?, wisdom_json = ?, negative_invariants_json = ?
-            WHERE faculty_id = ?
-        """, (new_ratio, stage, exec_cnt, fail_cnt, weight_delta, json.dumps(wisdom), json.dumps(invariants), faculty_id))
+            SET jat_ratio_percent = ?, maturity_stage = ?, execution_count = ?,
+                failure_count = ?, hebbian_weight = hebbian_weight + ?,
+                wisdom_json = ?, negative_invariants_json = ?, updated_at = ?
+            WHERE faculty_id = ?;
+            """,
+            (
+                new_ratio,
+                stage,
+                exec_cnt,
+                fail_cnt,
+                weight_delta,
+                json.dumps(wisdom),
+                json.dumps(invariants),
+                int(time.time()),
+                faculty_id,
+            ),
+        )
         self.conn.commit()
-        return {"faculty_id": faculty_id, "old_ratio": old_ratio, "new_ratio": new_ratio, "stage": stage, "wisdom_count": len(wisdom)}
+        return {
+            "faculty_id": faculty_id,
+            "old_ratio": old_ratio,
+            "new_ratio": new_ratio,
+            "stage": stage,
+            "wisdom_count": len(wisdom),
+        }
 
-    def record_archetype(self, task_signature: str, faculty_ids: List[str], adaptation_rules: Optional[List[str]] = None) -> str:
-        arch_id = "ARCH-" + hashlib.sha256(task_signature.encode()).hexdigest()[:8].upper()
-        self.conn.execute("""
-            INSERT INTO compound_archetypes (archetype_id, task_signature, faculty_ids_json, adaptation_rules_json, execution_count)
-            VALUES (?, ?, ?, ?, 1)
-            ON CONFLICT(task_signature) DO UPDATE SET execution_count = execution_count + 1
-        """, (arch_id, task_signature, json.dumps(faculty_ids), json.dumps(adaptation_rules or [])))
+    def record_archetype(
+        self,
+        task_signature: str,
+        faculty_ids: List[str],
+        adaptation_rules: Optional[List[str]] = None,
+    ) -> str:
+        """Record or increment a co-activated compound archetype signature."""
+        arch_id = "ARCH-" + hashlib.sha256(task_signature.encode("utf-8")).hexdigest()[:8].upper()
+        self.conn.execute(
+            """
+            INSERT INTO compound_archetypes (
+                archetype_id, task_signature, faculty_ids_json,
+                adaptation_rules_json, execution_count
+            ) VALUES (?, ?, ?, ?, 1)
+            ON CONFLICT(task_signature) DO UPDATE SET
+                execution_count = execution_count + 1;
+            """,
+            (arch_id, task_signature, json.dumps(faculty_ids), json.dumps(adaptation_rules or [])),
+        )
         self.conn.commit()
         return arch_id
 
-    def query_j_cortex(self, domain: str, symbol_name: str) -> Dict[str, Any]:
-        t0 = time.perf_counter()
-        rows = self.conn.execute("""
-            SELECT faculty_id, jat_ratio_percent, maturity_stage, wisdom_json, negative_invariants_json, jit_capsule_path
-            FROM cortical_faculties WHERE domain = ? AND symbol_name = ?
-        """, (domain, symbol_name)).fetchall()
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        return {"results": [dict(r) for r in rows], "latency_ms": latency_ms}
-
-
-if __name__ == "__main__":
-    cortex = ElasticJitJatCortex()
-    cortex.register_faculty(FacultyManifest(
-        faculty_id="FAC-OSS-001",
-        domain="Systems",
-        symbol_name="ConcurrencyGuard",
-        category="EXECUTION_KERNEL",
-        initial_jat_ratio=25,
-        wisdom_heuristics=["Prefer lock-free ring buffers on single-producer paths"],
-        negative_invariants=["FORBIDDEN: Nested mutex acquisition without deterministic rank order"],
-        procedural_jit_payload="def acquire_ordered(locks): return sorted(locks, key=lambda x: x.rank)"
-    ))
-    for i in range(15):
-        state = cortex.evolve_faculty("FAC-OSS-001", succeeded=True, learned_wisdom=f"Validated lock rank cycle {i}")
-    q = cortex.query_j_cortex("Systems", "ConcurrencyGuard")
-    assert state["new_ratio"] == 10 and state["stage"] == "MUSCLE_MEMORY_MASTER"
-    assert q["latency_ms"] < 2.5
-    print(f"[PASS] jitjat-core v2.0 Elastic Compaction verified (25% -> {state['new_ratio']}% JAT in {q['latency_ms']:.3f}ms)")
+    def close(self) -> None:
+        """Close the cortex database connection."""
+        try:
+            self.conn.close()
+        except sqlite3.Error:
+            pass

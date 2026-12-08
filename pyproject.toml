@@ -4,22 +4,30 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jitjat-core"
-version = "3.0.0"
+version = "2.0.0"
 authors = [
-  { name="Stephen Soos", email="stephen@dslabs.io" },
+  { name = "Stephen Soos", email = "stephen@dslabs.io" },
 ]
-description = "Sub-2.5ms Memory-Mapped Cognitive Substrate for Sovereign AI"
+description = "Sub-2.5ms Memory-Mapped Cognitive Hypergraph Substrate for Autonomous AI"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Database :: Database Engines/Servers",
 ]
 dependencies = []
 
+[project.scripts]
+jitjat = "jitjat.cli:main"
+
 [project.urls]
-"Homepage" = "https://github.com/dslabs/jitjat-core"
-"Bug Tracker" = "https://github.com/dslabs/jitjat-core/issues"
+"Homepage" = "https://github.com/Nodlshire/jitjat-core"
+"Bug Tracker" = "https://github.com/Nodlshire/jitjat-core/issues"

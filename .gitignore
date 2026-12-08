@@ -8,3 +8,12 @@ dist/
 build/
 *.egg-info/
 .login.env
+login.env
+*.env
+.backup_envs/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.agents/
+GEMINI.md
