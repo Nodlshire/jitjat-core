@@ -108,8 +108,8 @@ def test_trace_and_live_mcp_v8_with_overreach_scope_guard():
     out, err = proc.communicate("\n".join(json.dumps(r) for r in reqs) + "\n", timeout=15)
     assert proc.returncode == 0, f"MCP stderr: {err}"
     resps = [json.loads(ln) for ln in out.strip().splitlines()]
-    assert resps[0]["result"]["serverInfo"]["version"] == "8.5.0"
-    assert __version__ == "8.5.0"
+    assert resps[0]["result"]["serverInfo"]["version"] == "9.0.0"
+    assert __version__ == "9.0.0"
     assert "error" in resps[2] and resps[2]["error"]["code"] == -32003  # OverReach scope write blocked!
     tr = json.loads(resps[3]["result"]["content"][0]["text"])
     assert tr["selected_count"] == 1
@@ -217,3 +217,48 @@ def test_v85_procedural_trajectories_inhibitory_scars_and_contrastive_jsonl(tmp_
     assert len(lines) == 2
     neg = next(r for r in lines if r["record_type"] == "HARD_NEGATIVE_SCAR")
     assert neg["polarity"] == -1 and "info@company.co.uk" in neg["rejected"]
+
+
+def test_v90_memscene_consolidation_zero_ghost_invalidation_and_reflect():
+    eng = _make_eng()
+    eng.remember("Dr. Patel checked blood pressure in March.", entity_key="visit:patel", session_id="s1", event_date="2025-03-10", speaker="user")
+    eng.remember("Dr. Patel recommended daily walking in April.", entity_key="visit:patel2", session_id="s2", event_date="2025-04-12", speaker="user")
+    eng.remember("Dr. Kim reviewed dental X-ray in May.", entity_key="visit:kim", session_id="s3", event_date="2025-05-02", speaker="user")
+
+    cons = eng.consolidate_memscenes(min_items=2)
+    assert cons["scenes_created"] >= 1
+
+    # Reflect 2nd-hop reconstructive recall on counting/synthesis query stays within budget
+    ref = eng.reflect_reconstructive_recall("How many different doctors did I visit?", budget_tokens=450)
+    assert ref["tokens_used"] <= 450
+    assert "Patel" in ref["context_block"]
+
+    # Forgetting raw evidence MUST cascade-invalidate derived MEMSCENE with 0 ghosts!
+    f_res = eng.forget("visit:patel", cascade=True)
+    assert len(f_res["cascaded_invalidations"]) >= 1
+    active_scenes = eng.conn.execute("SELECT COUNT(*) FROM jitjat_memories WHERE kind='MEMSCENE' AND status='ACTIVE'").fetchone()[0]
+    assert active_scenes == 0
+
+
+def test_v90_ratchet_anti_drift_cap_and_skill_v_evidence_gate():
+    eng = _make_eng()
+    for i in range(6):
+        eng.record_procedural_trajectory(
+            goal=f"Workflow chain {i}",
+            steps=[f"STEP_A_{i}", f"STEP_B_{i}"],
+            entity_key=f"proc:chain_{i}",
+            evidence_weight=1 if i < 2 else (i + 1),
+        )
+    # Skill-V Evidence Gate blocks replacement when candidate_score < baseline_score
+    blk = eng.record_procedural_trajectory(
+        goal="Workflow chain 5 regressed",
+        steps=["BAD_STEP"],
+        entity_key="proc:chain_5",
+        baseline_score=0.90,
+        candidate_score=0.72,
+    )
+    assert blk["op"] == "SKILL_V_GATE_BLOCKED" and blk["gate_blocked"] is True
+
+    # Ratchet enforces max_active_procedural=3 and min_evidence=2
+    rat = eng.enforce_procedural_ratchet(max_active_procedural=3, min_evidence=2)
+    assert rat["active_procedural_kept"] == 3 and rat["retired_count"] == 3

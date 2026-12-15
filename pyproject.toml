@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jitjat-core"
-version = "8.5.0"
+version = "9.0.0"
 description = "Single-file SQLite WAL hybrid memory engine and MCP server with bi-temporal superseding, cascade deletion, source-withdrawal provenance, and retrieval tracing."
 readme = "README.md"
 requires-python = ">=3.10"

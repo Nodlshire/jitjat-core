@@ -1,12 +1,13 @@
 """
-jitjat-core v8.5 — Single-file SQLite WAL hybrid memory engine.
+jitjat-core v9.0 — Single-file SQLite WAL hybrid memory engine.
 
-Upgrades in v8.5:
-- Evidence-Gated Capability-Preserving Retention (CPE): protects verified high-evidence memories,
-  governing rules (`polarity = -1`), and proven procedural trajectories from silent overwrite by
-  low-evidence or unverified updates and aggressive context tail pruning.
-- Procedural trajectory & hard-negative scar hooks: `record_procedural_trajectory`,
-  `recall_procedural`, `record_inhibitory_scar`, and `export_contrastive_jsonl` for GPU training.
+Upgrades in v9.0:
+- MemScene Consolidation & Evidence-vs-Belief `Reflect`: consolidates related multi-session
+  memories into compact provenance-linked scene/entity summaries while keeping raw evidence
+  strictly separate from derived beliefs (superseding/forgetting invalidates derived beliefs
+  with 0 ghosts) + 2nd-hop reconstructive recall for counting/multi-session synthesis queries.
+- Ratchet Anti-Drift & Skill-V Evidence Gate: bounded active cap on procedural skills and
+  evidence-gated versioned skill replacement.
 """
 import hashlib
 import json
@@ -431,13 +432,22 @@ class JITJATEngine:
         verified: bool = True,
         evidence_weight: int = 3,
         tags: list[str] | None = None,
+        baseline_score: float | None = None,
+        candidate_score: float | None = None,
     ) -> dict:
-        """Record a distilled procedural tool chain protected by CPE when verified."""
+        """Record a distilled procedural tool chain protected by CPE and Skill-V Evidence Gate when verified."""
         clean_steps = [str(s).strip() for s in steps if str(s).strip()]
         chain_str = " -> ".join(clean_steps)
-        summary = f"PROCEDURAL ({macro_id or 'CHAIN'}): {goal.strip()} | Steps: {chain_str}"
-        payload = json.dumps({"goal": goal.strip(), "steps": clean_steps, "macro_id": macro_id, "verified": bool(verified)})
         ek = entity_key or f"proc_{hashlib.sha1(f'{goal}:{chain_str}'.encode()).hexdigest()[:10]}"
+        if baseline_score is not None and candidate_score is not None and float(candidate_score) < float(baseline_score):
+            self._log_tx(scope.strip().lower() or "default", "SKILL_V_GATE_BLOCKED", ek, [], f"cand={candidate_score}<base={baseline_score}")
+            self.conn.commit()
+            return {"mem_id": "", "scope": scope, "op": "SKILL_V_GATE_BLOCKED", "entity_key": ek, "gate_blocked": True}
+        summary = f"PROCEDURAL ({macro_id or 'CHAIN'}): {goal.strip()} | Steps: {chain_str}"
+        payload = json.dumps({
+            "goal": goal.strip(), "steps": clean_steps, "macro_id": macro_id,
+            "verified": bool(verified), "candidate_score": candidate_score,
+        })
         return self.remember(
             summary,
             scope=scope,
@@ -451,6 +461,146 @@ class JITJATEngine:
             evidence_weight=max(1, int(evidence_weight)),
             protect_retention=bool(verified),
         )
+
+    def consolidate_memscenes(self, *, scope: str = "default", min_items: int = 2) -> dict:
+        """
+        MemScene Consolidation (Evidence-vs-Belief separation):
+        Groups active raw evidence memories by shared entity into compact derived `MEMSCENE` beliefs
+        linked via `depends_on` so superseding or forgetting any raw evidence cascade-invalidates the
+        derived MemScene with zero ghosts.
+        """
+        sc = scope.strip().lower() or "default"
+        rows = self.conn.execute(
+            "SELECT mem_id, text, session_id, event_date, entity_key, entities_json "
+            "FROM jitjat_memories WHERE scope=? AND status='ACTIVE' AND polarity >= 0 AND kind IN ('VERBATIM', 'MEMCELL') "
+            "ORDER BY order_idx ASC",
+            (sc,),
+        ).fetchall()
+        skip_ents = {
+            "user", "assistant", "january", "february", "march", "april", "may", "june",
+            "july", "august", "september", "october", "november", "december",
+        }
+        by_ent: dict[str, list[tuple]] = {}
+        for r in rows:
+            ents = [str(e).lower() for e in json.loads(r[5] or "[]") if str(e).lower() not in skip_ents]
+            keys = ents if ents else ([str(r[4]).lower()] if r[4] else [str(r[2]).lower()])
+            for k_e in keys:
+                if k_e:
+                    by_ent.setdefault(k_e, []).append(r)
+
+        created_scenes = []
+        for ent, group in by_ent.items():
+            if len(group) < int(min_items):
+                continue
+            dep_keys = sorted({str(r[4]).strip().lower() for r in group if str(r[4]).strip()})
+            src_ids = [str(r[0]) for r in group]
+            sessions = sorted({str(r[2]) for r in group})
+            snippets = [re.sub(r"\s+", " ", str(r[1])).strip()[:110] for r in group[:5]]
+            scene_text = (
+                f"MEMSCENE [{ent}] ({len(group)} evidence items across {len(sessions)} sessions): "
+                + " | ".join(snippets)
+            )
+            scene_ek = f"memscene:{ent}"
+            res = self.remember(
+                scene_text,
+                scope=sc,
+                session_id="MEMSCENE",
+                entity_key=scene_ek,
+                depends_on=dep_keys,
+                derived_from_sources=src_ids,
+                tags=["memscene", "derived_belief", ent],
+                kind="MEMSCENE",
+                polarity=1,
+                verification_status="VERIFIED",
+                evidence_span=json.dumps({"entity": ent, "evidence_count": len(group), "sessions": sessions, "source_mem_ids": src_ids}),
+                evidence_weight=len(group),
+                protect_retention=False,
+                force_overwrite=True,
+            )
+            created_scenes.append({"mem_id": res["mem_id"], "entity": ent, "evidence_count": len(group), "depends_on": dep_keys})
+        return {"scope": sc, "scenes_created": len(created_scenes), "scenes": created_scenes}
+
+    def reflect_reconstructive_recall(
+        self,
+        query: str,
+        *,
+        scope: str = "default",
+        query_date: str = "",
+        budget_tokens: int = 850,
+    ) -> dict:
+        """
+        Evidence-vs-Belief Reflect pass with sufficiency check + 2nd-hop reconstructive recall
+        for counting / multi-session synthesis queries while staying strictly within `budget_tokens`.
+        """
+        primary = self.recall(query, scope=scope, query_date=query_date, budget_tokens=budget_tokens)
+        q_low = (query or "").lower()
+        needs_multi_hop = any(k in q_low for k in ("how many", "all ", "compare", "list ", "every ", "different ", "total ", "across "))
+        if not needs_multi_hop or primary["tokens_used"] >= int(0.88 * budget_tokens):
+            primary["reflect_second_hop"] = False
+            return primary
+
+        # 2nd-hop reconstructive expansion using entities discovered in primary evidence + MemScene beliefs
+        sc = scope.strip().lower() or "default"
+        seen_ids = {m["id"] for m in primary["memories"]}
+        seed_ents = set(_extract_entities(query))
+        for m in primary["memories"][:4]:
+            seed_ents.update(_extract_entities(m.get("text", "")))
+        if not seed_ents:
+            primary["reflect_second_hop"] = False
+            return primary
+
+        hop_query = query + " " + " ".join(sorted(seed_ents)[:6])
+        cands2, _ = self._retrieve_ranked(hop_query, scope=sc, query_date=query_date, include_invariants=False)
+        extra_lines, extra_mems = [], []
+        used_tok = int(primary["tokens_used"])
+        for c in cands2:
+            if c["id"] in seen_ids:
+                continue
+            c.pop("_vec", None)
+            line = self._format_context_line(c)
+            ltok = max(1, len(line) // 4)
+            if used_tok + ltok > budget_tokens:
+                continue
+            extra_lines.append(line)
+            extra_mems.append(c)
+            seen_ids.add(c["id"])
+            used_tok += ltok
+            if len(extra_mems) >= 3:
+                break
+
+        if extra_mems:
+            primary["memories"] = primary["memories"] + extra_mems
+            primary["context_block"] = (primary["context_block"] + "\n" + "\n".join(extra_lines)).strip()
+            primary["tokens_used"] = max(1, len(primary["context_block"]) // 4)
+            primary["reflect_second_hop"] = True
+            primary["reflect_added_count"] = len(extra_mems)
+        else:
+            primary["reflect_second_hop"] = False
+            primary["reflect_added_count"] = 0
+        return primary
+
+    def enforce_procedural_ratchet(self, *, scope: str = "default", max_active_procedural: int = 20, min_evidence: int = 2) -> dict:
+        """Ratchet Anti-Drift: enforce bounded active cap on procedural skills and retire low-evidence drift."""
+        now = int(time.time())
+        sc = scope.strip().lower() or "default"
+        rows = self.conn.execute(
+            "SELECT mem_id, evidence_count, access_count, order_idx FROM jitjat_memories "
+            "WHERE scope=? AND status='ACTIVE' AND kind='PROCEDURAL' ORDER BY evidence_count DESC, access_count DESC, order_idx DESC",
+            (sc,),
+        ).fetchall()
+        retired = []
+        kept = 0
+        for mid, ev_cnt, acc_cnt, _ in rows:
+            if int(ev_cnt) < int(min_evidence) or kept >= int(max_active_procedural):
+                self.conn.execute("UPDATE jitjat_memories SET status='RATCHET_RETIRED', valid_until=? WHERE mem_id=?", (now, mid))
+                self.conn.execute("DELETE FROM jitjat_fts WHERE mem_id=?", (mid,))
+                retired.append(mid)
+            else:
+                kept += 1
+        if retired:
+            self._log_tx(sc, "RATCHET_RETIRE", "procedural", retired, f"cap={max_active_procedural},min_ev={min_evidence}")
+            self.conn.commit()
+        return {"scope": sc, "active_procedural_kept": kept, "retired_count": len(retired), "retired_ids": retired}
 
     def recall_procedural(self, query: str, *, scope: str = "default", limit: int = 5) -> list[dict]:
         """Retrieve verified procedural trajectories ranked by hybrid relevance and evidence weight."""
@@ -965,7 +1115,7 @@ class JITJATEngine:
         else:
             rows = self.conn.execute("SELECT mem_id, scope, text, speaker, session_id, event_date, entity_key, source_id, depends_on_json, tags_json, kind, polarity, verification_status FROM jitjat_memories WHERE status='ACTIVE' ORDER BY order_idx ASC").fetchall()
         return {
-            "schema": "jitjat-portable-v8.5",
+            "schema": "jitjat-portable-v9.0",
             "records": [
                 {"mem_id": r[0], "scope": r[1], "text": r[2], "speaker": r[3], "session_id": r[4], "event_date": r[5], "entity_key": r[6], "source_id": r[7], "depends_on": json.loads(r[8]), "tags": json.loads(r[9]), "kind": r[10], "polarity": r[11], "verification_status": r[12]}
                 for r in rows
