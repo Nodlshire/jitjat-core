@@ -108,8 +108,8 @@ def test_trace_and_live_mcp_v8_with_overreach_scope_guard():
     out, err = proc.communicate("\n".join(json.dumps(r) for r in reqs) + "\n", timeout=15)
     assert proc.returncode == 0, f"MCP stderr: {err}"
     resps = [json.loads(ln) for ln in out.strip().splitlines()]
-    assert resps[0]["result"]["serverInfo"]["version"] == "8.4.0"
-    assert __version__ == "8.4.0"
+    assert resps[0]["result"]["serverInfo"]["version"] == "8.5.0"
+    assert __version__ == "8.5.0"
     assert "error" in resps[2] and resps[2]["error"]["code"] == -32003  # OverReach scope write blocked!
     tr = json.loads(resps[3]["result"]["content"][0]["text"])
     assert tr["selected_count"] == 1
@@ -156,3 +156,64 @@ def test_v84_compact_packing_preserves_governing_rule_header():
     first_line = rec["context_block"].splitlines()[0]
     assert first_line.startswith("[GOVERNING RULE (-1)]")
     assert "NEVER expose customer SSNs externally." in first_line
+
+
+def test_v85_cpe_evidence_gated_retention_protects_verified_high_evidence():
+    eng = _make_eng()
+    base = eng.remember(
+        "Primary statutory vault key is VAULT-ALPHA-99.",
+        entity_key="vault:key",
+        verification_status="VERIFIED",
+        evidence_weight=4,
+        protect_retention=True,
+    )
+    assert base["op"] == "ADD"
+
+    # Low-evidence update must be blocked by CPE retention guard
+    low_upd = eng.remember("Vault key might be VAULT-GUESS-01.", entity_key="vault:key", evidence_weight=1)
+    assert low_upd["op"] == "RETENTION_PROTECTED" and low_upd["retention_blocked"] is True
+
+    # Unverified update even with equal weight must be blocked
+    unver_upd = eng.remember("Unverified vault key VAULT-NOISE-02.", entity_key="vault:key", verification_status="UNVERIFIED", evidence_weight=5)
+    assert unver_upd["op"] == "RETENTION_PROTECTED" and unver_upd["retention_blocked"] is True
+
+    rec = eng.recall("statutory vault key")
+    assert "VAULT-ALPHA-99" in rec["context_block"]
+    assert "VAULT-GUESS-01" not in rec["context_block"]
+
+    # High-evidence verified update supersedes cleanly
+    hi_upd = eng.remember("Primary statutory vault key rotated to VAULT-BETA-42.", entity_key="vault:key", verification_status="VERIFIED", evidence_weight=4)
+    assert hi_upd["op"] == "UPDATE"
+    assert "VAULT-BETA-42" in eng.recall("statutory vault key")["context_block"]
+
+
+def test_v85_procedural_trajectories_inhibitory_scars_and_contrastive_jsonl(tmp_path):
+    eng = _make_eng()
+    p = eng.record_procedural_trajectory(
+        goal="Resolve named UK director and verify email via 6-Gate Shield",
+        steps=["SKILL-OSINT-OFFICER-RESOLVER", "SKILL-SHIELD-6GATE"],
+        macro_id="MACRO-OSINT6G",
+        evidence_weight=4,
+        tags=["osint", "staffa"],
+    )
+    assert p["op"] == "ADD"
+
+    procs = eng.recall_procedural("UK director verify email 6-Gate")
+    assert len(procs) >= 1 and procs[0]["kind"] == "PROCEDURAL"
+
+    s = eng.record_inhibitory_scar(
+        rule_text="NEVER send Staffa outreach to generic info@ role inboxes.",
+        trigger_context="Draft Staffa email to info@company.co.uk",
+        bad_action="send_email(to='info@company.co.uk')",
+        safe_alternative="Resolve named director via SKILL-OSINT-OFFICER-RESOLVER first.",
+    )
+    assert s["op"] == "ADD"
+
+    out_jsonl = tmp_path / "contrastive_pairs.jsonl"
+    recs = eng.export_contrastive_jsonl(output_path=out_jsonl)
+    types = {r["record_type"] for r in recs}
+    assert types == {"POSITIVE_TRAJECTORY", "HARD_NEGATIVE_SCAR"}
+    lines = [json.loads(ln) for ln in out_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 2
+    neg = next(r for r in lines if r["record_type"] == "HARD_NEGATIVE_SCAR")
+    assert neg["polarity"] == -1 and "info@company.co.uk" in neg["rejected"]

@@ -135,8 +135,10 @@ def select_budgeted_context(
             break
         if sel[io] > 0.5:
             continue
+        # Capability-Preserving Retention (CPE): never tail-prune verified high-evidence or retention-protected items
+        is_cpe_protected = bool(pool[io].get("retention_protected", False)) or int(pool[io].get("evidence_count", 1)) >= 3
         # Avoid filling remaining budget with low-relevance tail noise once core evidence is selected
-        if int(sel.sum()) >= 5 and top_score > 0.0 and float(scores[io]) < 0.35 * top_score:
+        if not is_cpe_protected and int(sel.sum()) >= 5 and top_score > 0.0 and float(scores[io]) < 0.35 * top_score:
             continue
         sid = sess[io]
         if sess_cnt.get(sid, 0) >= max_per_session:

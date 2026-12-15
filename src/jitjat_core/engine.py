@@ -1,12 +1,12 @@
 """
-jitjat-core v8.4 — Single-file SQLite WAL hybrid memory engine.
+jitjat-core v8.5 — Single-file SQLite WAL hybrid memory engine.
 
-Upgrades in v8.4:
-- Neural-aware hybrid fusion: detects high-capacity custom neural `embed_fn` vs static CPU vectors,
-  removing static-vector dampening and incorporating `event_date` into neural embeddings.
-- Compact reader-friendly context packing: removes verbose `[VERBATIM #k | ...]` / `[SPEAKER: ...]`
-  metadata wrappers while strictly preserving uncompressed `[GOVERNING RULE (-1)]` headers.
-- Accurate 4-chars/token accounting and relative-score tail pruning in `select_budgeted_context`.
+Upgrades in v8.5:
+- Evidence-Gated Capability-Preserving Retention (CPE): protects verified high-evidence memories,
+  governing rules (`polarity = -1`), and proven procedural trajectories from silent overwrite by
+  low-evidence or unverified updates and aggressive context tail pruning.
+- Procedural trajectory & hard-negative scar hooks: `record_procedural_trajectory`,
+  `recall_procedural`, `record_inhibitory_scar`, and `export_contrastive_jsonl` for GPU training.
 """
 import hashlib
 import json
@@ -149,7 +149,9 @@ class JITJATEngine:
                 valid_from INTEGER NOT NULL,
                 valid_until INTEGER NOT NULL DEFAULT 0,
                 access_count INTEGER NOT NULL DEFAULT 0,
-                embedding_blob BLOB
+                embedding_blob BLOB,
+                evidence_count INTEGER NOT NULL DEFAULT 1,
+                retention_protected INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS jitjat_raw_sources (
                 source_id TEXT PRIMARY KEY,
@@ -201,6 +203,11 @@ class JITJATEngine:
             CREATE INDEX IF NOT EXISTS idx_jel_scope_ent ON jitjat_entity_links(scope, entity);
             CREATE INDEX IF NOT EXISTS idx_jsp_src ON jitjat_source_provenance(source_id);
         """)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(jitjat_memories)").fetchall()}
+        if "evidence_count" not in cols:
+            self.conn.execute("ALTER TABLE jitjat_memories ADD COLUMN evidence_count INTEGER NOT NULL DEFAULT 1")
+        if "retention_protected" not in cols:
+            self.conn.execute("ALTER TABLE jitjat_memories ADD COLUMN retention_protected INTEGER NOT NULL DEFAULT 0")
         self.conn.commit()
 
     def _log_tx(self, scope: str, op: str, entity_key: str, target_ids: list[str], reason: str):
@@ -263,6 +270,9 @@ class JITJATEngine:
         media_uri: str = "",
         evidence_span: str = "",
         cascade_on_update: bool = True,
+        evidence_weight: int = 1,
+        protect_retention: bool = False,
+        force_overwrite: bool = False,
     ) -> dict:
         now = int(time.time())
         sc = scope.strip().lower() or "default"
@@ -270,6 +280,8 @@ class JITJATEngine:
         ver = verification_status.strip().upper()
         if ver not in ("VERIFIED", "UNVERIFIED", "REFUTED"):
             raise ValueError(f"Invalid verification_status: {verification_status}")
+        ev_w = max(1, int(evidence_weight))
+        prot_flag = 1 if (protect_retention or polarity < 0 or (kind.upper() == "PROCEDURAL" and ver == "VERIFIED")) else 0
 
         anchored = anchor_exact_calendar(text.strip(), event_date) if event_date else text.strip()
         anchored_store = f"[SPEAKER: {speaker}] {anchored}" if (speaker and f"[SPEAKER: {speaker}]" not in anchored) else anchored
@@ -287,12 +299,31 @@ class JITJATEngine:
         tx_op = "ADD"
         if ek and polarity >= 0:
             old_rows = self.conn.execute(
-                "SELECT mem_id FROM jitjat_memories WHERE scope = ? AND entity_key = ? AND status = 'ACTIVE' AND polarity >= 0",
+                "SELECT mem_id, verification_status, evidence_count, retention_protected FROM jitjat_memories "
+                "WHERE scope = ? AND entity_key = ? AND status = 'ACTIVE' AND polarity >= 0",
                 (sc, ek),
             ).fetchall()
+            # Evidence-Gated Capability-Preserving Retention (CPE):
+            # Block low-evidence or unverified updates from silently degrading verified protected memories.
+            if old_rows and not force_overwrite:
+                protected_old = [
+                    r for r in old_rows
+                    if r[1] == "VERIFIED" and (int(r[3]) == 1 or int(r[2]) >= 3)
+                    and (ver != "VERIFIED" or ev_w < int(r[2]))
+                ]
+                if protected_old:
+                    prot_ids = [r[0] for r in protected_old]
+                    self._log_tx(sc, "RETENTION_GUARD_BLOCKED", ek, prot_ids, f"incoming_ver={ver},incoming_ev={ev_w}")
+                    self.conn.commit()
+                    return {
+                        "mem_id": prot_ids[0], "scope": sc, "op": "RETENTION_PROTECTED",
+                        "anchored_text": anchored_store, "entity_key": ek,
+                        "superseded_ids": [], "cascaded_invalidations": [],
+                        "protected_ids": prot_ids, "retention_blocked": True,
+                    }
             if old_rows:
                 tx_op = "UPDATE"
-            for (old_id,) in old_rows:
+            for old_id, _, _, _ in old_rows:
                 self.conn.execute("UPDATE jitjat_memories SET status = 'SUPERSEDED', superseded_by = ?, valid_until = ? WHERE mem_id = ?", (mid, now, old_id))
                 self.conn.execute("DELETE FROM jitjat_fts WHERE mem_id = ?", (old_id,))
                 superseded_ids.append(old_id)
@@ -305,11 +336,11 @@ class JITJATEngine:
             emb_blob = vec_arr[0].astype(np.float32).tobytes()
 
         self.conn.execute(
-            "INSERT INTO jitjat_memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', '', ?, 0, 0, ?)",
+            "INSERT INTO jitjat_memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', '', ?, 0, 0, ?, ?, ?)",
             (
                 mid, sc, text.strip(), anchored_store, speaker, session_id, event_date, ek, source_id,
                 json.dumps(dep_list), json.dumps(ents), json.dumps(tag_list), kind, int(polarity),
-                ver, modality, media_uri, evidence_span, toks, nxt_order, now, emb_blob,
+                ver, modality, media_uri, evidence_span, toks, nxt_order, now, emb_blob, ev_w, prot_flag,
             ),
         )
         if ver != "REFUTED":
@@ -367,13 +398,13 @@ class JITJATEngine:
             mem_rows.append((
                 mid, sc, txt, anc_store, spk, sid, edate, ek, src_id, "[]",
                 json.dumps(ents), json.dumps(tags), kind, pol, "VERIFIED", "text", "", "",
-                toks, order_i, "ACTIVE", "", now, 0, 0, eblob,
+                toks, order_i, "ACTIVE", "", now, 0, 0, eblob, 1, 1 if pol < 0 else 0,
             ))
             fts_rows.append((mid, sc, anc_store, spk, edate, ek, " ".join(tags)))
             for e in ents:
                 ent_rows.append((sc, e, mid))
 
-        self.conn.executemany("INSERT INTO jitjat_memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", mem_rows)
+        self.conn.executemany("INSERT INTO jitjat_memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", mem_rows)
         self.conn.executemany("INSERT INTO jitjat_fts (mem_id, scope, anchored_text, speaker, event_date, entity_key, tags) VALUES (?, ?, ?, ?, ?, ?, ?)", fts_rows)
         if ent_rows:
             self.conn.executemany("INSERT OR IGNORE INTO jitjat_entity_links VALUES (?, ?, ?)", ent_rows)
@@ -385,8 +416,135 @@ class JITJATEngine:
         return self.remember(
             rule_text, scope=scope, session_id="INVARIANT",
             entity_key=entity_key or f"inv_{hashlib.sha1(rule_text.encode()).hexdigest()[:8]}",
-            tags=(tags or []) + ["invariant", "policy"], kind="INVARIANT", polarity=-1, cascade_on_update=False,
+            tags=(tags or []) + ["invariant", "policy"], kind="INVARIANT", polarity=-1,
+            cascade_on_update=False, evidence_weight=5, protect_retention=True,
         )
+
+    def record_procedural_trajectory(
+        self,
+        goal: str,
+        steps: list[str],
+        *,
+        scope: str = "default",
+        entity_key: str = "",
+        macro_id: str = "",
+        verified: bool = True,
+        evidence_weight: int = 3,
+        tags: list[str] | None = None,
+    ) -> dict:
+        """Record a distilled procedural tool chain protected by CPE when verified."""
+        clean_steps = [str(s).strip() for s in steps if str(s).strip()]
+        chain_str = " -> ".join(clean_steps)
+        summary = f"PROCEDURAL ({macro_id or 'CHAIN'}): {goal.strip()} | Steps: {chain_str}"
+        payload = json.dumps({"goal": goal.strip(), "steps": clean_steps, "macro_id": macro_id, "verified": bool(verified)})
+        ek = entity_key or f"proc_{hashlib.sha1(f'{goal}:{chain_str}'.encode()).hexdigest()[:10]}"
+        return self.remember(
+            summary,
+            scope=scope,
+            session_id=macro_id or "PROCEDURAL",
+            entity_key=ek,
+            tags=list(dict.fromkeys((tags or []) + ["procedural", "trajectory"] + ([macro_id.lower()] if macro_id else []))),
+            kind="PROCEDURAL",
+            polarity=1,
+            verification_status="VERIFIED" if verified else "UNVERIFIED",
+            evidence_span=payload,
+            evidence_weight=max(1, int(evidence_weight)),
+            protect_retention=bool(verified),
+        )
+
+    def recall_procedural(self, query: str, *, scope: str = "default", limit: int = 5) -> list[dict]:
+        """Retrieve verified procedural trajectories ranked by hybrid relevance and evidence weight."""
+        cands, _ = self._retrieve_ranked(query, scope=scope, include_invariants=False)
+        procs = [c for c in cands if c.get("kind") == "PROCEDURAL" and c.get("verification_status") == "VERIFIED"]
+        for p in procs:
+            p.pop("_vec", None)
+        procs.sort(key=lambda c: -(float(c["score"]) + 0.05 * math.log1p(int(c.get("evidence_count", 1)))))
+        return procs[:max(1, int(limit))]
+
+    def record_inhibitory_scar(
+        self,
+        rule_text: str,
+        *,
+        scope: str = "default",
+        entity_key: str = "",
+        trigger_context: str = "",
+        bad_action: str = "",
+        safe_alternative: str = "",
+        tags: list[str] | None = None,
+    ) -> dict:
+        """Pin a polarity = -1 inhibitory scar with structured hard-negative contrastive metadata."""
+        payload = json.dumps({
+            "trigger_context": trigger_context.strip(),
+            "bad_action": bad_action.strip(),
+            "safe_alternative": safe_alternative.strip(),
+        })
+        ek = entity_key or f"scar_{hashlib.sha1(f'{rule_text}:{bad_action}'.encode()).hexdigest()[:10]}"
+        return self.remember(
+            rule_text.strip(),
+            scope=scope,
+            session_id="INHIBITORY_SCAR",
+            entity_key=ek,
+            tags=list(dict.fromkeys((tags or []) + ["scar", "inhibitory", "hard_negative"])),
+            kind="SCAR",
+            polarity=-1,
+            verification_status="VERIFIED",
+            evidence_span=payload,
+            evidence_weight=5,
+            protect_retention=True,
+            cascade_on_update=False,
+        )
+
+    def export_contrastive_jsonl(self, output_path: str | Path | None = None, *, scope: str | None = None) -> list[dict]:
+        """Export verified positive procedural trajectories and polarity = -1 inhibitory scars as contrastive JSONL."""
+        sql = (
+            "SELECT mem_id, scope, text, kind, polarity, verification_status, evidence_span, evidence_count, entity_key "
+            "FROM jitjat_memories WHERE status = 'ACTIVE' AND verification_status = 'VERIFIED' "
+            "AND (kind = 'PROCEDURAL' OR polarity < 0)"
+        )
+        params: tuple = ()
+        if scope:
+            sql += " AND scope = ?"
+            params = (scope.strip().lower(),)
+        sql += " ORDER BY order_idx ASC"
+        rows = self.conn.execute(sql, params).fetchall()
+        records: list[dict] = []
+        for mid, sc, txt, kind, pol, ver, ev_span, ev_cnt, ek in rows:
+            meta = {}
+            if ev_span:
+                try:
+                    meta = json.loads(ev_span)
+                except Exception:
+                    meta = {}
+            if int(pol) < 0:
+                records.append({
+                    "record_type": "HARD_NEGATIVE_SCAR",
+                    "mem_id": mid,
+                    "scope": sc,
+                    "entity_key": ek,
+                    "polarity": int(pol),
+                    "evidence_count": int(ev_cnt),
+                    "prompt": meta.get("trigger_context") or txt,
+                    "chosen": meta.get("safe_alternative") or txt,
+                    "rejected": meta.get("bad_action") or f"VIOLATION: {txt}",
+                })
+            else:
+                records.append({
+                    "record_type": "POSITIVE_TRAJECTORY",
+                    "mem_id": mid,
+                    "scope": sc,
+                    "entity_key": ek,
+                    "polarity": int(pol),
+                    "evidence_count": int(ev_cnt),
+                    "prompt": meta.get("goal") or txt,
+                    "chosen": " -> ".join(meta.get("steps", [])) if meta.get("steps") else txt,
+                    "rejected": "",
+                    "macro_id": meta.get("macro_id", ""),
+                })
+        if output_path is not None:
+            p = Path(output_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("\n".join(json.dumps(r, ensure_ascii=True) for r in records) + ("\n" if records else ""), encoding="utf-8")
+        return records
 
     def set_verification_status(self, mem_id: str, status: str) -> dict:
         st = status.strip().upper()
@@ -609,7 +767,8 @@ class JITJATEngine:
 
         active_rows = self.conn.execute(
             "SELECT mem_id, anchored_text, speaker, session_id, event_date, entity_key, source_id, kind, polarity, "
-            "verification_status, modality, media_uri, evidence_span, tokens, order_idx, valid_from, access_count, embedding_blob "
+            "verification_status, modality, media_uri, evidence_span, tokens, order_idx, valid_from, access_count, "
+            "embedding_blob, evidence_count, retention_protected "
             "FROM jitjat_memories WHERE scope = ? AND status = 'ACTIVE' AND verification_status != 'REFUTED'",
             (sc,),
         ).fetchall()
@@ -680,6 +839,7 @@ class JITJATEngine:
                 "entity_key": r[5], "source_id": r[6], "kind": r[7], "polarity": pol,
                 "verification_status": r[9], "modality": r[10], "media_uri": r[11], "evidence_span": r[12],
                 "tokens": int(r[13]), "order_idx": int(r[14]), "score": round(float(final_score), 5),
+                "evidence_count": int(r[18]), "retention_protected": bool(r[19]),
                 "channels": {
                     "fts_rank": fts_ranks.get(mid),
                     "fts_bm25": round(fts_raw.get(mid, 0.0), 4),
@@ -805,7 +965,7 @@ class JITJATEngine:
         else:
             rows = self.conn.execute("SELECT mem_id, scope, text, speaker, session_id, event_date, entity_key, source_id, depends_on_json, tags_json, kind, polarity, verification_status FROM jitjat_memories WHERE status='ACTIVE' ORDER BY order_idx ASC").fetchall()
         return {
-            "schema": "jitjat-portable-v8.4",
+            "schema": "jitjat-portable-v8.5",
             "records": [
                 {"mem_id": r[0], "scope": r[1], "text": r[2], "speaker": r[3], "session_id": r[4], "event_date": r[5], "entity_key": r[6], "source_id": r[7], "depends_on": json.loads(r[8]), "tags": json.loads(r[9]), "kind": r[10], "polarity": r[11], "verification_status": r[12]}
                 for r in rows
