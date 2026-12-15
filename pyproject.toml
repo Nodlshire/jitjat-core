@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jitjat-core"
+version = "8.4.0"
+description = "Single-file SQLite WAL hybrid memory engine and MCP server with bi-temporal superseding, cascade deletion, source-withdrawal provenance, and retrieval tracing."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [{name = "Stephen Soos", email = "stephen@staffa.work"}]
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+local = ["model2vec>=0.11.0", "sqlite-vec>=0.1.6"]
+
+[project.scripts]
+jitjat = "jitjat_core.cli:main"
+jitjat-mcp = "jitjat_core.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

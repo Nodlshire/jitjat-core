@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+_legacy_jitjat_core_v75_backup/
+benchmarks/data/
+.env
+*.env
+*login.env*
