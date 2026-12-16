@@ -864,8 +864,8 @@ class JITJATEngine:
         # Dynamically balance lexical vs dense: neural embedders get balanced high-capacity dense weight,
         # while static CPU vectors remain margin-gated behind Porter-stemmed BM25.
         if is_neural:
-            w_lex = 0.48 * (0.75 + 0.25 * fts_sharpness)
-            w_vec = 0.52 * dense_sharpness
+            w_lex = 0.34 * (0.60 + 0.40 * fts_sharpness)
+            w_vec = 0.66 * max(0.55, dense_sharpness)
         else:
             w_lex = 0.62 * (0.65 + 0.35 * fts_sharpness)
             w_vec = 0.38 * dense_sharpness
@@ -894,7 +894,7 @@ class JITJATEngine:
                 agree_b = (0.09 * min(s_fts, s_vec)) if is_neural else (0.10 if (fts_ranks[mid] <= 20 and dense_ranks[mid] <= 20) else 0.0)
             else:
                 agree_b = 0.0
-            bg_b = min(0.14, 0.07 * sum(1 for bg in bigrams if bg in txt_low))
+            bg_b = min(0.08 if is_neural else 0.14, (0.04 if is_neural else 0.07) * sum(1 for bg in bigrams if bg in txt_low))
             spk_b = 0.035 if (speaker_ents and any(se in txt_low for se in speaker_ents)) else 0.0
             fp_b = 0.04 if (first_person_q and str(r[2]).strip().lower() == "user") else 0.0
             eb = min(0.16, ent_boost.get(mid, 0.0)) if is_neural else ent_boost.get(mid, 0.0)
@@ -1028,7 +1028,7 @@ class JITJATEngine:
             best_t = ts[0] if ts else 0.0
             best_o = ov_scs.get(sid, 0.0)
             second_t = ts[1] if len(ts) > 1 else 0.0
-            agg = max(best_t, best_o) + 0.10 * second_t + 0.06 * min(best_t, best_o)
+            agg = max(best_t, best_o) + 0.05 * second_t + 0.04 * min(best_t, best_o)
             scored.append((sid, agg))
         scored.sort(key=lambda x: -x[1])
         return scored, cands
