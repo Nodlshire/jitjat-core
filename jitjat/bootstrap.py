@@ -38,14 +38,14 @@ def init_substrate_schema(db_path: str = "jitjat_cortex.db") -> None:
         configure_connection(conn)
         cur = conn.cursor()
 
-        # 1. N-ary Hypergraph Nodes
+        # 1. N-ary Hypergraph Nodes (with bi-temporal & FadeMem columns)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS synaptic_hypergraph_nodes (
                 node_id TEXT PRIMARY KEY,
                 node_type TEXT NOT NULL CHECK (
                     node_type IN (
                         'SPEC', 'FACULTY', 'INVARIANT', 'TOOL',
-                        'TEST_GATE', 'CONCEPT', 'HEURISTIC', 'INHIBITS'
+                        'TEST_GATE', 'CONCEPT', 'HEURISTIC', 'INHIBITS', 'LOG'
                     )
                 ),
                 canonical_symbol TEXT NOT NULL UNIQUE,
@@ -60,9 +60,36 @@ def init_substrate_schema(db_path: str = "jitjat_cortex.db") -> None:
                     status IN ('ACTIVE', 'PROBATIONARY', 'QUARANTINED')
                 ),
                 created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                track TEXT NOT NULL DEFAULT 'VERBATIM',
+                entity_key TEXT,
+                valid_from REAL,
+                valid_until REAL,
+                superseded_by TEXT,
+                access_count INTEGER NOT NULL DEFAULT 0,
+                decay_half_life_days REAL
             );
         """)
+        # Safe backward-compatible migrations for pre-v2.1.0 databases
+        existing_cols = {
+            str(r[1])
+            for r in cur.execute("PRAGMA table_info(synaptic_hypergraph_nodes);").fetchall()
+        }
+        migrations = [
+            ("track", "TEXT NOT NULL DEFAULT 'VERBATIM'"),
+            ("entity_key", "TEXT"),
+            ("valid_from", "REAL"),
+            ("valid_until", "REAL"),
+            ("superseded_by", "TEXT"),
+            ("access_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("decay_half_life_days", "REAL"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                cur.execute(
+                    f"ALTER TABLE synaptic_hypergraph_nodes ADD COLUMN {col_name} {col_def};"
+                )
+
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_synaptic_nodes_type "
             "ON synaptic_hypergraph_nodes(node_type, status);"
@@ -74,6 +101,10 @@ def init_substrate_schema(db_path: str = "jitjat_cortex.db") -> None:
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_synaptic_nodes_updated "
             "ON synaptic_hypergraph_nodes(updated_at DESC);"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_synaptic_nodes_entity "
+            "ON synaptic_hypergraph_nodes(entity_key, valid_until);"
         )
 
         # 2. Clause-Gated Hyperedges

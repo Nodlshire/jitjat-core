@@ -1,4 +1,4 @@
-# JITJAT Core v2.0.0
+# JITJAT Core v2.1.0
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python: 3.10+](https://img.shields.io/badge/python-3.10+-green.svg)](https://www.python.org/)
@@ -71,13 +71,13 @@ jitjat bench
 
 Measured locally with `jitjat bench` on `11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz`, `15.39 GB RAM`, `Linux 7.1.13`, `SQLite 3.51.2`, `Python 3.14.7`. Full machine-readable telemetry is stored in [BENCHMARK_RECEIPTS.json](BENCHMARK_RECEIPTS.json).
 
-| Metric | Flat `.SKILL.md` (20 files) | JITJAT Core v2.0.0 |
+| Metric | Flat `.SKILL.md` (20 files) | JITJAT Core v2.1.0 |
 |---|---|---|
 | Tokens at rest | 2,780 tokens | **0 tokens** |
-| Active turn tokens | 2,780 tokens | **350 tokens** (`87.41%` reduction) |
-| Retrieval latency (P50) | Linear prompt scan | **0.7585 ms** (Avg: `0.8021 ms`, P99: `1.3150 ms`) |
+| Active turn tokens | 2,780 tokens | **230 tokens** (`91.73%` reduction) |
+| Retrieval latency (P50) | Linear prompt scan | **1.0866 ms** (Avg: `1.1581 ms`, P99: `1.8932 ms`) |
 | Post-execution `/dev/shm` residue | N/A | **0 bytes** |
-| External dependencies | Prompt loader / vector DB | **0 (Python stdlib + SQLite WAL)** |
+| External dependencies | Prompt loader / vector DB | **0 (Python stdlib + SQLite WAL; optional `numpy` extras)** |
 
 ---
 
@@ -87,6 +87,15 @@ Measured locally with `jitjat bench` on `11th Gen Intel(R) Core(TM) i5-1135G7 @ 
 * **Air-Gap and Local-First:** Runs entirely on local disk and `/dev/shm` with zero network calls and zero embedding API spend.
 * **Deterministic Latency:** Indexed FTS5 BM25 + cycle-safe recursive CTE traversal stays under the 2.5ms SLA without stochastic embedding variance.
 * **Works With Any LLM or Harness:** Ships with a stdlib JSON-RPC stdio MCP server (`jitjat mcp`) and CLI (`jitjat`).
+
+---
+
+## Optional Extras (v2.1.0)
+
+* **QUBO / PLdSB Capsule Packer:** `pip install -e ".[quantum]"` installs `numpy>=1.24.0` for type-aware Heated-dSB / PLdSB packing (`jitjat query --qubo`). Without `numpy`, JITJAT automatically falls back to the pure-stdlib greedy packer.
+* **Framework Bridges:** `pip install -e ".[bridges]"` installs optional support for `HermesJitJatBridge`, `LangGraphJitJatRetriever`, and `CrewAIJitJatMiddleware` (`jitjat/bridges.py`).
+* **Standalone MCP Entry Point:** `jitjat-mcp --db cortex.db` launches the stdio JSON-RPC 2.0 MCP server.
+* **Observability CLI:** `jitjat trace "<query>"` inspects latency, BM25 scores, FadeMem decay weights, and excluded superseded nodes; `jitjat diff` compares deterministic JSONL snapshots.
 
 ---
 

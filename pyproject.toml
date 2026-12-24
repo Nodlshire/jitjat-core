@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jitjat-core"
-version = "2.0.0"
+version = "2.1.0"
 authors = [
   { name = "Stephen Soos", email = "stephen@dslabs.io" },
 ]
@@ -25,8 +25,13 @@ classifiers = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+quantum = ["numpy>=1.24.0"]
+bridges = ["numpy>=1.24.0"]
+
 [project.scripts]
 jitjat = "jitjat.cli:main"
+jitjat-mcp = "jitjat.cli:mcp_main"
 
 [project.urls]
 "Homepage" = "https://github.com/Nodlshire/jitjat-core"

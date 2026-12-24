@@ -185,6 +185,18 @@ def run_mcp_server(db_path: str) -> int:
     return 0
 
 
+def mcp_main(argv: Optional[List[str]] = None) -> int:
+    """Console entry point for ``jitjat-mcp``."""
+    parser = argparse.ArgumentParser(
+        prog="jitjat-mcp",
+        description="JITJAT Core stdio JSON-RPC 2.0 MCP server",
+    )
+    parser.add_argument("--db", default=DEFAULT_DB, help="SQLite DB path")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    args = parser.parse_args(argv)
+    return run_mcp_server(args.db)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jitjat",
@@ -205,7 +217,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_query.add_argument("--db", default=DEFAULT_DB, help="SQLite DB path")
     p_query.add_argument("--max-hops", type=int, default=3)
     p_query.add_argument("--max-tokens", type=int, default=MICHELANGELO_MAX_TOKENS)
+    p_query.add_argument("--qubo", action="store_true", help="Enable optional NumPy QUBO/PLdSB packer")
     p_query.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_trace = sub.add_parser("trace", help="Trace latency, BM25 scores, FadeMem decay, and excluded nodes")
+    p_trace.add_argument("text", help="Query terms")
+    p_trace.add_argument("--db", default=DEFAULT_DB, help="SQLite DB path")
+    p_trace.add_argument("--max-hops", type=int, default=3)
+    p_trace.add_argument("--max-tokens", type=int, default=MICHELANGELO_MAX_TOKENS)
+    p_trace.add_argument("--qubo", action="store_true", help="Enable optional NumPy QUBO/PLdSB packer")
+    p_trace.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_diff = sub.add_parser("diff", help="Diff two JSONL hypergraph snapshots or export one")
+    p_diff.add_argument("snapshot_a", nargs="?", help="First JSONL snapshot path")
+    p_diff.add_argument("snapshot_b", nargs="?", help="Second JSONL snapshot path")
+    p_diff.add_argument("--export", default=None, help="Export current DB nodes to a JSONL snapshot")
+    p_diff.add_argument("--db", default=DEFAULT_DB, help="SQLite DB path (used with --export)")
+    p_diff.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     p_bench = sub.add_parser("bench", help="Run the reproducible Michelangelo Benchmark")
     p_bench.add_argument("--iterations", type=int, default=1000)
@@ -242,18 +270,81 @@ def main(argv: Optional[List[str]] = None) -> int:
                 query_terms=args.text,
                 max_hops=args.max_hops,
                 max_tokens=args.max_tokens,
+                use_qubo=args.qubo,
             )
             if args.as_json:
                 print(json.dumps(res, indent=2))
             else:
                 print(
                     f"[{res['latency_ms']:.3f} ms | {res['estimated_tokens']} tokens | "
-                    f"{res['node_count']} nodes]"
+                    f"{res['node_count']} nodes | packer={res['packer']}]"
                 )
                 print(res["capsule_text"])
             return 0
         finally:
             engine.close()
+
+    if args.command == "trace":
+        engine = JitJatEngine(args.db)
+        try:
+            res = engine.trace_query(
+                query_terms=args.text,
+                max_hops=args.max_hops,
+                max_tokens=args.max_tokens,
+                use_qubo=args.qubo,
+            )
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(
+                    f"TRACE query='{res['query']}' latency={res['latency_ms']:.4f}ms "
+                    f"packer={res['packer']} tokens={res['estimated_tokens']} "
+                    f"selected={res['node_count']} excluded_temporal={len(res['excluded_temporal'])}"
+                )
+                for c in res["candidates"]:
+                    bm25 = f"{c['bm25_score']:.4f}" if c["bm25_score"] is not None else "n/a"
+                    print(
+                        f"  + {c['node_id']} ({c['node_type']}/{c['track']}, pol={c['polarity']}) "
+                        f"bm25={bm25} fade={c['fademem_weight']:.4f} eff={c['effective_score']:.4f} hop={c['depth']}"
+                    )
+                for ex in res["excluded_temporal"]:
+                    print(
+                        f"  - EXCLUDED {ex['node_id']} ({ex['canonical_symbol']}) "
+                        f"superseded_by={ex['superseded_by']} valid_until={ex['valid_until']}"
+                    )
+            return 0
+        finally:
+            engine.close()
+
+    if args.command == "diff":
+        if args.export:
+            engine = JitJatEngine(args.db)
+            try:
+                count = engine.export_snapshot(args.export)
+                print(json.dumps({"status": "ok", "snapshot": str(Path(args.export).resolve()), "nodes": count}))
+                return 0
+            finally:
+                engine.close()
+        if not args.snapshot_a or not args.snapshot_b:
+            parser.error("diff requires snapshot_a and snapshot_b, or --export <path>.")
+        diff = JitJatEngine.diff_snapshots(args.snapshot_a, args.snapshot_b)
+        if args.as_json:
+            print(json.dumps(diff, indent=2))
+        else:
+            print(
+                f"DIFF {diff['snapshot_a']} -> {diff['snapshot_b']}: "
+                f"+{len(diff['added'])} added, -{len(diff['removed'])} removed, "
+                f"~{len(diff['modified'])} modified, ^{len(diff['superseded'])} superseded"
+            )
+            for nid in diff["added"]:
+                print(f"  + {nid}")
+            for nid in diff["removed"]:
+                print(f"  - {nid}")
+            for s in diff["superseded"]:
+                print(f"  ^ {s['node_id']} -> {s['new_superseded_by']}")
+            for m in diff["modified"]:
+                print(f"  ~ {m['node_id']} ({m['status_before']} -> {m['status_after']})")
+        return 0
 
     if args.command == "bench":
         from .benchmark import run_michelangelo_benchmark

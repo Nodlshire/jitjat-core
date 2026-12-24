@@ -1,5 +1,5 @@
 {
-  "benchmark": "JITJAT v2.0.0 Michelangelo Benchmark",
+  "benchmark": "JITJAT v2.1.0 Michelangelo Benchmark",
   "status": "PASS",
   "system_telemetry": {
     "cpu_model": "11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz",
@@ -7,7 +7,7 @@
     "os_platform": "Linux-7.1.13-200.fc44.x86_64-x86_64-with-glibc2.43",
     "sqlite_version": "3.51.2",
     "python_version": "3.14.7",
-    "timestamp_utc": "2026-12-08T01:50:03.709657+00:00"
+    "timestamp_utc": "2026-12-24T10:43:21.337119+00:00"
   },
   "workload": {
     "flat_skill_files": 20,
@@ -18,19 +18,19 @@
     "iterations": 1000
   },
   "latency_ms": {
-    "avg": 0.8021,
-    "p50": 0.7585,
-    "p95": 1.1824,
-    "p99": 1.315,
+    "avg": 1.1581,
+    "p50": 1.0866,
+    "p95": 1.6935,
+    "p99": 1.8932,
     "sla_target_ms": 2.5,
     "sla_met": true
   },
   "token_budget": {
     "flat_markdown_tokens_at_rest": 2780,
     "jitjat_tokens_at_rest": 0,
-    "jitjat_active_capsule_tokens": 350,
+    "jitjat_active_capsule_tokens": 230,
     "michelangelo_cap_tokens": 350,
-    "active_turn_reduction_pct": 87.41
+    "active_turn_reduction_pct": 91.73
   },
   "ephemeral_shm": {
     "mounted_during_call": true,

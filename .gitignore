@@ -11,9 +11,7 @@ build/
 login.env
 *.env
 .backup_envs/
-*.db
-*.db-wal
-*.db-shm
+*.db*
 *.log
 .agents/
 GEMINI.md
