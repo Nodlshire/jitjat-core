@@ -1,6 +1,6 @@
-"""JITJAT Core v2.1.0 Public API."""
+"""JITJAT Core v2.1.1 Public API."""
 
-__version__ = "2.1.0"
+__version__ = "2.1.1"
 __author__ = "Stephen Soos"
 
 from .bootstrap import configure_connection, init_substrate_schema
@@ -20,6 +20,7 @@ from .elastic_cortex import (
 )
 from .engine import JitJatEngine, JitJatEngineError, compute_fademem_weight
 from .plasticity import (
+    close_cached_connections,
     compute_bayesian_oja_weight,
     compute_elastic_jat_budget,
     get_forbidden_pathways,
@@ -49,6 +50,7 @@ __all__ = [
     "SwatKVMapper",
     "TransducerError",
     "clamp_to_michelangelo",
+    "close_cached_connections",
     "compute_bayesian_oja_weight",
     "compute_elastic_jat_budget",
     "compute_fademem_weight",

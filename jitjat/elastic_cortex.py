@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import tempfile
 import time
@@ -138,13 +139,11 @@ class ElasticJitJatCortex:
         self.conn.commit()
         return {"faculty_id": manifest.faculty_id, "jat_ratio": manifest.initial_jat_ratio}
 
-    @contextmanager
-    def mount_capsule(
+    def _build_capsule_payload(
         self,
         faculty_id: str,
         max_tokens: int = MICHELANGELO_MAX_TOKENS,
-    ) -> Iterator[Path]:
-        """Mount a <= 350-token volatile capsule in /dev/shm and unlink it on exit."""
+    ) -> Dict[str, Any]:
         row = self.conn.execute(
             "SELECT * FROM cortical_faculties WHERE faculty_id = ?;",
             (faculty_id,),
@@ -164,13 +163,28 @@ class ElasticJitJatCortex:
         ).strip()
 
         clamped_text = clamp_to_michelangelo(raw_body, max_tokens=max_tokens)
-        payload = {
+        return {
             "faculty_id": faculty_id,
             "estimated_tokens": estimate_tokens(clamped_text),
             "capsule_text": clamped_text,
         }
+
+    @contextmanager
+    def mount_capsule(
+        self,
+        faculty_id: str,
+        max_tokens: int = MICHELANGELO_MAX_TOKENS,
+    ) -> Iterator[Path]:
+        """Mount a <= 350-token volatile capsule in /dev/shm (mode 0o600) and unlink it on exit."""
+        payload = self._build_capsule_payload(faculty_id, max_tokens=max_tokens)
         capsule_path = self.shm_dir / f"{faculty_id}.{int(time.time_ns())}.jit.json"
-        capsule_path.write_text(json.dumps(payload), encoding="utf-8")
+        fd = os.open(str(capsule_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload))
+        except Exception:
+            capsule_path.unlink(missing_ok=True)
+            raise
         try:
             yield capsule_path
         finally:
@@ -217,10 +231,9 @@ class ElasticJitJatCortex:
         faculty_id: str,
         max_tokens: int = MICHELANGELO_MAX_TOKENS,
     ) -> Dict[str, Any]:
-        """Tier 3: Surgical hydration clamped strictly to <= 350 tokens."""
+        """Tier 3: Surgical in-memory hydration clamped strictly to <= 350 tokens."""
         t0 = time.perf_counter()
-        with self.mount_capsule(faculty_id, max_tokens=max_tokens) as capsule_path:
-            data = json.loads(capsule_path.read_text(encoding="utf-8"))
+        data = self._build_capsule_payload(faculty_id, max_tokens=max_tokens)
         data["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 4)
         return data
 

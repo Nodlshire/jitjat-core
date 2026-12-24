@@ -66,24 +66,34 @@ MCP_TOOLS: List[Dict[str, Any]] = [
 ]
 
 
-def _handle_mcp_tool(db_path: str, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+def _handle_mcp_tool(
+    db_path: str,
+    name: str,
+    args: Dict[str, Any],
+    engine: Optional[JitJatEngine] = None,
+) -> Dict[str, Any]:
+    owns_engine = engine is None
     if name == "jitjat_query":
-        engine = JitJatEngine(db_path)
+        eng = JitJatEngine(db_path) if owns_engine else engine
+        assert eng is not None
         try:
-            return engine.query_capsule(
+            return eng.query_capsule(
                 query_terms=str(args.get("query", "")),
                 max_hops=int(args.get("max_hops", 3)),
                 max_tokens=int(args.get("max_tokens", MICHELANGELO_MAX_TOKENS)),
             )
         finally:
-            engine.close()
+            if owns_engine:
+                eng.close()
 
     if name == "jitjat_ingest":
-        engine = JitJatEngine(db_path)
+        eng = JitJatEngine(db_path) if owns_engine else engine
+        assert eng is not None
         try:
-            return SkillTransducer(engine).ingest_path(str(args["path"]))
+            return SkillTransducer(eng).ingest_path(str(args["path"]))
         finally:
-            engine.close()
+            if owns_engine:
+                eng.close()
 
     if name == "jitjat_feedback":
         return record_outcome(
@@ -94,23 +104,51 @@ def _handle_mcp_tool(db_path: str, name: str, args: Dict[str, Any]) -> Dict[str,
         )
 
     if name == "jitjat_stats":
-        engine = JitJatEngine(db_path)
+        eng = JitJatEngine(db_path) if owns_engine else engine
+        assert eng is not None
         try:
-            return engine.get_stats()
+            return eng.get_stats()
         finally:
-            engine.close()
+            if owns_engine:
+                eng.close()
 
     raise ValueError(f"Unknown tool: {name}")
 
 
-def handle_mcp_message(msg: Dict[str, Any], db_path: str) -> Optional[Dict[str, Any]]:
+def handle_mcp_message(
+    msg: Dict[str, Any],
+    db_path: str,
+    engine: Optional[JitJatEngine] = None,
+) -> Optional[Dict[str, Any]]:
     """Process a single JSON-RPC 2.0 MCP message and return a response dict (or None for notifications)."""
+    if not isinstance(msg, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+        }
+
     method = msg.get("method")
+    has_id = "id" in msg and msg.get("id") is not None
     req_id = msg.get("id")
     params = msg.get("params") or {}
 
-    if method == "notifications/initialized" or req_id is None:
+    if not isinstance(method, str) or not method:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id if has_id else None,
+            "error": {"code": -32600, "message": "Invalid Request: missing method"},
+        }
+
+    if method.startswith("notifications/"):
         return None
+
+    if not has_id:
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: missing id"},
+        }
 
     if method == "initialize":
         return {
@@ -133,7 +171,7 @@ def handle_mcp_message(msg: Dict[str, Any], db_path: str) -> Optional[Dict[str, 
         tool_name = params.get("name", "")
         tool_args = params.get("arguments") or {}
         try:
-            res = _handle_mcp_tool(db_path, tool_name, tool_args)
+            res = _handle_mcp_tool(db_path, tool_name, tool_args, engine=engine)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -160,28 +198,31 @@ def handle_mcp_message(msg: Dict[str, Any], db_path: str) -> Optional[Dict[str, 
 
 
 def run_mcp_server(db_path: str) -> int:
-    """Run the stdio JSON-RPC 2.0 MCP server loop."""
-    init_substrate_schema(db_path)
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError as exc:
-            err = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
-            }
-            sys.stdout.write(json.dumps(err) + "\n")
-            sys.stdout.flush()
-            continue
+    """Run the stdio JSON-RPC 2.0 MCP server loop with a persistent JitJatEngine."""
+    engine = JitJatEngine(db_path)
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                err = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                }
+                sys.stdout.write(json.dumps(err) + "\n")
+                sys.stdout.flush()
+                continue
 
-        resp = handle_mcp_message(msg, db_path)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            resp = handle_mcp_message(msg, db_path, engine=engine)
+            if resp is not None:
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+    finally:
+        engine.close()
     return 0
 
 

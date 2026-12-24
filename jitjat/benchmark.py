@@ -166,7 +166,7 @@ def run_michelangelo_benchmark(
             engine.close()
 
     results: Dict[str, Any] = {
-        "benchmark": "JITJAT v2.1.0 Michelangelo Benchmark",
+        "benchmark": "JITJAT v2.1.1 Michelangelo Benchmark",
         "status": "PASS" if p50_ms <= 2.5 and active_tokens <= MICHELANGELO_MAX_TOKENS and residual_bytes == 0 else "FAIL",
         "system_telemetry": _get_system_telemetry(),
         "workload": {
@@ -202,7 +202,7 @@ def run_michelangelo_benchmark(
         Path(receipts_path).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 
     print("=" * 68)
-    print("JITJAT v2.1.0 MICHELANGELO BENCHMARK")
+    print("JITJAT v2.1.1 MICHELANGELO BENCHMARK")
     print("=" * 68)
     print(f"Status:                 {results['status']}")
     print(f"Dataset:                {flat_skill_count} .SKILL.md files -> {stats['nodes']} nodes, {stats['edges']} edges")

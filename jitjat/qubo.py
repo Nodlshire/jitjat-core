@@ -7,10 +7,11 @@ Bifurcation (PLdSB) step:
     x_tilde_k = x_k + tau_lead * y_k
 
 Enforces:
-- Strict <= 350-token (<= 1,400-char) Michelangelo ceiling.
+- Strict <= 350-token (<= 1,400-char) Michelangelo ceiling (accounting for
+  formatted `[FORBIDDEN: ...]` / `[TYPE:...]` capsule line wrappers).
 - Type-aware priority ordering (polarity=-1 / INHIBITS / INVARIANT pinned first,
   then FACULTY and TOOL, suppressing redundant LOG spam).
-- Semantic/lexical duplicate suppression.
+- Semantic/lexical duplicate suppression with cached token sets & BoW vectors.
 - Graceful automatic fallback to a pure-stdlib greedy packer when NumPy is absent.
 """
 
@@ -47,31 +48,43 @@ TYPE_PRIORITY: Dict[str, int] = {
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
 
 
-def _build_bow_vectors(texts: Sequence[str], dim: int = 64) -> List[List[float]]:
-    """Deterministic hashed bag-of-words vectors with zero external dependencies."""
-    vecs: List[List[float]] = []
-    for text in texts:
-        vec = [0.0] * dim
-        for tok in _TOKEN_RE.findall((text or "").lower()):
-            idx = hash(tok) % dim
-            vec[idx] += 1.0
-        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-        vecs.append([v / norm for v in vec])
-    return vecs
+def format_capsule_line(node: Dict[str, Any]) -> str:
+    """Format a node dict identically to ``JitJatEngine.query_capsule``."""
+    if int(node.get("polarity", 1)) == -1 or node.get("node_type") == "INHIBITS":
+        return f"[FORBIDDEN: {node.get('canonical_symbol', '')}] {node.get('spec_text', '')}"
+    return f"[{node.get('node_type', 'CONCEPT')}:{node.get('canonical_symbol', '')}] {node.get('spec_text', '')}"
 
 
-def _stable_bow_vectors(texts: Sequence[str], dim: int = 64) -> List[List[float]]:
-    """Process-stable hashed bag-of-words vectors using FNV-1a 32-bit hashing."""
+def _stable_bow_vector(text: str, dim: int = 64) -> List[float]:
+    """Compute a single process-stable FNV-1a hashed bag-of-words unit vector."""
+    vec = [0.0] * dim
+    for tok in _TOKEN_RE.findall((text or "").lower()):
+        h = 2166136261
+        for ch in tok.encode("utf-8"):
+            h = ((h ^ ch) * 16777619) & 0xFFFFFFFF
+        vec[h % dim] += 1.0
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    inv_norm = 1.0 / norm
+    return [v * inv_norm for v in vec]
+
+
+def _stable_bow_vectors(
+    texts: Sequence[str],
+    dim: int = 64,
+    ids: Optional[Sequence[str]] = None,
+    cache: Optional[Dict[str, List[float]]] = None,
+) -> List[List[float]]:
+    """Process-stable hashed bag-of-words vectors with optional per-node caching."""
     vecs: List[List[float]] = []
-    for text in texts:
-        vec = [0.0] * dim
-        for tok in _TOKEN_RE.findall((text or "").lower()):
-            h = 2166136261
-            for ch in tok.encode("utf-8"):
-                h = ((h ^ ch) * 16777619) & 0xFFFFFFFF
-            vec[h % dim] += 1.0
-        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
-        vecs.append([v / norm for v in vec])
+    for i, text in enumerate(texts):
+        cache_key = ids[i] if (ids is not None and cache is not None) else None
+        if cache_key is not None and cache_key in cache:  # type: ignore[operator]
+            vecs.append(cache[cache_key])  # type: ignore[index]
+            continue
+        vec = _stable_bow_vector(text, dim=dim)
+        if cache_key is not None:
+            cache[cache_key] = vec  # type: ignore[index]
+        vecs.append(vec)
     return vecs
 
 
@@ -81,7 +94,7 @@ def _jaccard_similarity(a: set[str], b: set[str]) -> float:
     inter = len(a & b)
     if inter == 0:
         return 0.0
-    return inter / float(len(a | b))
+    return inter / float(len(a) + len(b) - inter)
 
 
 def _greedy_fallback_pack(
@@ -93,8 +106,9 @@ def _greedy_fallback_pack(
     cand_texts: Optional[Sequence[str]] = None,
     budget: float = float(MICHELANGELO_MAX_TOKENS),
     dup_threshold: float = 0.65,
+    token_sets_cache: Optional[Dict[str, set[str]]] = None,
 ) -> Dict[str, Any]:
-    """Pure-stdlib greedy packer with polarity=-1 pinning and duplicate suppression."""
+    """Pure-stdlib greedy packer with polarity=-1 pinning and cached duplicate suppression."""
     k = len(cand_ids)
     if k == 0:
         return {
@@ -105,10 +119,17 @@ def _greedy_fallback_pack(
         }
 
     eff_budget = min(float(budget), float(MICHELANGELO_MAX_TOKENS))
-    token_sets = [
-        set(_TOKEN_RE.findall((cand_texts[i] if cand_texts else cand_ids[i]).lower()))
-        for i in range(k)
-    ]
+    token_sets: List[set[str]] = []
+    for i in range(k):
+        cid = cand_ids[i]
+        if token_sets_cache is not None and cid in token_sets_cache:
+            token_sets.append(token_sets_cache[cid])
+        else:
+            raw = cand_texts[i] if cand_texts is not None else cid
+            tset = set(_TOKEN_RE.findall(raw.lower()))
+            if token_sets_cache is not None:
+                token_sets_cache[cid] = tset
+            token_sets.append(tset)
 
     # Sort pinned inhibitory/invariant nodes first, then by type priority & relevance.
     order = sorted(
@@ -130,8 +151,10 @@ def _greedy_fallback_pack(
         is_pinned = polarities[i] < 0 or node_types[i] in ("INHIBITS", "INVARIANT")
         if not is_pinned and chosen:
             is_dup = False
+            t_i = token_sets[i]
+            nt_i = node_types[i]
             for j in chosen:
-                if node_types[i] == node_types[j] and _jaccard_similarity(token_sets[i], token_sets[j]) >= dup_threshold:
+                if nt_i == node_types[j] and _jaccard_similarity(t_i, token_sets[j]) >= dup_threshold:
                     is_dup = True
                     break
             if is_dup:
@@ -159,35 +182,10 @@ def pack_capsule_type_aware_qubo(
     cand_texts: Optional[Sequence[str]] = None,
     seed: int = 42,
     force_greedy: bool = False,
+    token_sets_cache: Optional[Dict[str, set[str]]] = None,
+    bow_vecs_cache: Optional[Dict[str, List[float]]] = None,
 ) -> Dict[str, Any]:
-    """Pack candidates into a <=350-token capsule using Heated-dSB QUBO + optional PLdSB.
-
-    Parameters
-    ----------
-    rel_scores:
-        Relevance score per candidate.
-    cand_vecs:
-        Optional (K, D) array-like embedding vectors. When omitted, deterministic
-        FNV-1a hashed bag-of-words vectors are constructed from ``cand_texts``/``cand_ids``.
-    cand_tokens:
-        Estimated token cost per candidate.
-    cand_ids:
-        Unique identifier per candidate.
-    node_types:
-        Node type label per candidate (e.g. ``INHIBITS``, ``INVARIANT``, ``FACULTY``, ``TOOL``, ``LOG``).
-    polarities:
-        Optional polarity per candidate (``-1`` pins inhibitory safety rules first).
-    budget:
-        Token budget clamped to ``MICHELANGELO_MAX_TOKENS`` (350).
-    tau_lead:
-        PLdSB phase-leading coefficient (``0.0`` disables phase leading; ``0.65`` default).
-    cand_texts:
-        Optional raw text per candidate used when ``cand_vecs`` is None or falling back to greedy.
-    seed:
-        Deterministic RNG seed for reproducible annealed selection.
-    force_greedy:
-        If True, bypass NumPy even if installed and use the stdlib greedy packer.
-    """
+    """Pack candidates into a <=350-token capsule using Heated-dSB QUBO + optional PLdSB."""
     k = len(cand_ids)
     eff_budget = min(float(budget), float(MICHELANGELO_MAX_TOKENS))
     pol_list = [1.0] * k if polarities is None else [float(p) for p in polarities]
@@ -209,6 +207,7 @@ def pack_capsule_type_aware_qubo(
             polarities=pol_list,
             cand_texts=cand_texts,
             budget=eff_budget,
+            token_sets_cache=token_sets_cache,
         )
 
     rs = np.asarray(rel_scores, dtype=np.float32)
@@ -238,7 +237,10 @@ def pack_capsule_type_aware_qubo(
 
     if cand_vecs is None:
         source_texts = list(cand_texts) if cand_texts is not None else list(cand_ids)
-        vecs = np.asarray(_stable_bow_vectors(source_texts), dtype=np.float32)
+        vecs = np.asarray(
+            _stable_bow_vectors(source_texts, ids=cand_ids, cache=bow_vecs_cache),
+            dtype=np.float32,
+        )
     else:
         vecs = np.asarray(cand_vecs, dtype=np.float32)
 
@@ -280,7 +282,7 @@ def pack_capsule_type_aware_qubo(
         # Phase-Leading Discrete Simulated Bifurcation (PLdSB): x_tilde_k = x_k + tau * y_k
         x_lead = x + tau * y
         q_sign = np.sign(np.where(x_lead == 0.0, 1.0, x_lead))
-        noise = 0.14 * (1.0 - a) * rng.standard_normal(y.shape).astype(np.float32)
+        noise = 0.14 * (1.0 - a) * rng.standard_normal(y.shape, dtype=np.float32)
         y = y + (-(1.0 - a) * x + c0 * (q_sign @ j_mat + h_vec)) * dt + noise
         x_next = x + y * dt
         hit = np.abs(x_next) > 1.0
@@ -299,7 +301,9 @@ def pack_capsule_type_aware_qubo(
         i for i in range(k)
         if pols[i] < 0 or node_types[i] in ("INHIBITS", "INVARIANT")
     ]
-    pinned_indices.sort(key=lambda i: (0 if pols[i] < 0 else 1, TYPE_PRIORITY.get(node_types[i], 10), -float(r_eff[i])))
+    pinned_indices.sort(
+        key=lambda i: (0 if pols[i] < 0 else 1, TYPE_PRIORITY.get(node_types[i], 10), -float(r_eff[i]))
+    )
     for pi in pinned_indices:
         if sel[pi] < 0.5 and float(sel @ sub_t) + float(sub_t[pi]) <= eff_budget:
             sel[pi] = 1.0
@@ -339,19 +343,19 @@ def pack_nodes_for_capsule(
     max_tokens: int = MICHELANGELO_MAX_TOKENS,
     use_qubo: bool = False,
     tau_lead: float = 0.65,
+    token_sets_cache: Optional[Dict[str, set[str]]] = None,
+    bow_vecs_cache: Optional[Dict[str, List[float]]] = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
-    """Convenience adapter that packs node dicts from ``JitJatEngine.traverse_hypergraph``."""
+    """Pack node dicts using exact formatted wrapper lengths (`[FORBIDDEN: ...]` / `[TYPE:...]`)."""
     if not nodes:
         return [], ("qubo-pldsb" if (use_qubo and HAS_NUMPY and tau_lead > 0) else "greedy")
 
     cand_ids = [str(n["node_id"]) for n in nodes]
     node_types = [str(n.get("node_type", "CONCEPT")) for n in nodes]
     polarities = [float(n.get("polarity", 1)) for n in nodes]
-    cand_texts = [
-        f"{n.get('canonical_symbol', '')} {n.get('spec_text', '')}"
-        for n in nodes
-    ]
-    cand_tokens = [float(max(1, (len(t) + 3) // 4)) for t in cand_texts]
+    formatted_lines = [format_capsule_line(n) for n in nodes]
+    # Include newline separator cost (1 char) conservatively in token estimate.
+    cand_tokens = [float(max(1, (len(line) + 4) // 4)) for line in formatted_lines]
     rel_scores = [float(n.get("effective_score", n.get("priority_weight", 0.5))) for n in nodes]
 
     result = pack_capsule_type_aware_qubo(
@@ -363,8 +367,10 @@ def pack_nodes_for_capsule(
         polarities=polarities,
         budget=float(min(max_tokens, MICHELANGELO_MAX_TOKENS)),
         tau_lead=tau_lead,
-        cand_texts=cand_texts,
+        cand_texts=formatted_lines,
         force_greedy=not use_qubo,
+        token_sets_cache=token_sets_cache,
+        bow_vecs_cache=bow_vecs_cache,
     )
     selected = [nodes[i] for i in result["selected_indices"]]
     return selected, str(result["packer"])

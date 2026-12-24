@@ -1,9 +1,8 @@
 """JITJAT Framework Bridges (Hermes, LangGraph, CrewAI).
 
 Dependency-light adapters with zero hard imports of third-party agent
-frameworks at module load time. All bridges enforce the <=350-token
-Michelangelo ceiling and wire execution outcomes back into the 4 Bounded
-Plasticity Laws.
+frameworks at module load time. Reuses persistent JitJatEngine connections
+to avoid per-call DDL/PRAGMA overhead.
 """
 
 from __future__ import annotations
@@ -16,7 +15,23 @@ from .engine import MICHELANGELO_MAX_TOKENS, JitJatEngine
 from .plasticity import record_outcome
 
 
-class HermesJitJatBridge:
+class _PersistentEngineMixin:
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        self._engine: Optional[JitJatEngine] = None
+
+    def _get_engine(self) -> JitJatEngine:
+        if self._engine is None:
+            self._engine = JitJatEngine(self.db_path)
+        return self._engine
+
+    def close(self) -> None:
+        if self._engine is not None:
+            self._engine.close()
+            self._engine = None
+
+
+class HermesJitJatBridge(_PersistentEngineMixin):
     """Turn-level hook bridge for Hermes Agent runtimes."""
 
     def __init__(
@@ -25,23 +40,19 @@ class HermesJitJatBridge:
         use_qubo: bool = False,
         max_tokens: int = MICHELANGELO_MAX_TOKENS,
     ) -> None:
-        self.db_path = db_path
+        super().__init__(db_path)
         self.use_qubo = use_qubo
         self.max_tokens = min(int(max_tokens), MICHELANGELO_MAX_TOKENS)
 
     def before_turn(self, task_prompt: str, max_hops: int = 3) -> Dict[str, Any]:
         """Hydrate a <=350-token capsule before an agent turn."""
-        engine = JitJatEngine(self.db_path)
-        try:
-            return engine.query_capsule(
-                query_terms=task_prompt,
-                max_hops=max_hops,
-                max_tokens=self.max_tokens,
-                use_qubo=self.use_qubo,
-                record_access=True,
-            )
-        finally:
-            engine.close()
+        return self._get_engine().query_capsule(
+            query_terms=task_prompt,
+            max_hops=max_hops,
+            max_tokens=self.max_tokens,
+            use_qubo=self.use_qubo,
+            record_access=True,
+        )
 
     def after_tool(
         self,
@@ -64,26 +75,22 @@ class HermesJitJatBridge:
         entity_key: Optional[str] = None,
     ) -> str:
         """Pin an infinite-half-life INHIBITS guardrail into the hypergraph."""
-        engine = JitJatEngine(self.db_path)
-        try:
-            digest = hashlib.sha256(symbol.encode("utf-8")).hexdigest()[:10]
-            node_id = f"INHIBITS-{digest}"
-            return engine.upsert_node(
-                node_id=node_id,
-                canonical_symbol=symbol,
-                spec_text=rule_text,
-                node_type="INHIBITS",
-                source_path="jitjat/bridges.py",
-                entity_key=entity_key,
-                track="VERBATIM",
-                decay_half_life_days=None,
-                updated_at=int(time.time()),
-            )
-        finally:
-            engine.close()
+        digest = hashlib.sha256(symbol.encode("utf-8")).hexdigest()[:10]
+        node_id = f"INHIBITS-{digest}"
+        return self._get_engine().upsert_node(
+            node_id=node_id,
+            canonical_symbol=symbol,
+            spec_text=rule_text,
+            node_type="INHIBITS",
+            source_path="jitjat/bridges.py",
+            entity_key=entity_key,
+            track="VERBATIM",
+            decay_half_life_days=None,
+            updated_at=int(time.time()),
+        )
 
 
-class LangGraphJitJatRetriever:
+class LangGraphJitJatRetriever(_PersistentEngineMixin):
     """Callable retriever wrapper compatible with LangGraph node/state graphs."""
 
     def __init__(
@@ -93,24 +100,20 @@ class LangGraphJitJatRetriever:
         max_hops: int = 3,
         max_tokens: int = MICHELANGELO_MAX_TOKENS,
     ) -> None:
-        self.db_path = db_path
+        super().__init__(db_path)
         self.use_qubo = use_qubo
         self.max_hops = int(max_hops)
         self.max_tokens = min(int(max_tokens), MICHELANGELO_MAX_TOKENS)
 
     def retrieve(self, query: str) -> Dict[str, Any]:
         """Fetch a bounded <=350-token capsule dict for graph state injection."""
-        engine = JitJatEngine(self.db_path)
-        try:
-            return engine.query_capsule(
-                query_terms=query,
-                max_hops=self.max_hops,
-                max_tokens=self.max_tokens,
-                use_qubo=self.use_qubo,
-                record_access=True,
-            )
-        finally:
-            engine.close()
+        return self._get_engine().query_capsule(
+            query_terms=query,
+            max_hops=self.max_hops,
+            max_tokens=self.max_tokens,
+            use_qubo=self.use_qubo,
+            record_access=True,
+        )
 
     def invoke(self, query: str) -> List[Dict[str, Any]]:
         """LangChain/LangGraph-style document list output."""
@@ -148,7 +151,7 @@ class LangGraphJitJatRetriever:
         raise TypeError("Expected str query or dict state for LangGraphJitJatRetriever.")
 
 
-class CrewAIJitJatMiddleware:
+class CrewAIJitJatMiddleware(_PersistentEngineMixin):
     """Pre-turn context packer and post-execution feedback middleware for CrewAI."""
 
     def __init__(
@@ -157,23 +160,19 @@ class CrewAIJitJatMiddleware:
         use_qubo: bool = False,
         max_tokens: int = MICHELANGELO_MAX_TOKENS,
     ) -> None:
-        self.db_path = db_path
+        super().__init__(db_path)
         self.use_qubo = use_qubo
         self.max_tokens = min(int(max_tokens), MICHELANGELO_MAX_TOKENS)
 
     def pack_context(self, task_description: str, max_hops: int = 3) -> Dict[str, Any]:
         """Pack a <=350-token context capsule for a CrewAI task."""
-        engine = JitJatEngine(self.db_path)
-        try:
-            return engine.query_capsule(
-                query_terms=task_description,
-                max_hops=max_hops,
-                max_tokens=self.max_tokens,
-                use_qubo=self.use_qubo,
-                record_access=True,
-            )
-        finally:
-            engine.close()
+        return self._get_engine().query_capsule(
+            query_terms=task_description,
+            max_hops=max_hops,
+            max_tokens=self.max_tokens,
+            use_qubo=self.use_qubo,
+            record_access=True,
+        )
 
     def record_task_outcome(
         self,

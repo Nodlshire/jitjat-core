@@ -1,7 +1,7 @@
 """Zero-Copy POSIX Shared-Memory Transfer Bus (SwaT Bus).
 
-Pure Python stdlib array('f') + SHA-256 payload-verified /dev/shm transfer bus
-for multi-agent handoffs, with automatic unlink() on consume.
+Pure Python stdlib SHA-256 payload-verified /dev/shm transfer bus for
+multi-agent handoffs, with automatic unlink() and ledger CONSUMED tracking.
 """
 
 from __future__ import annotations
@@ -19,7 +19,9 @@ from typing import Any, Dict, Optional, Tuple
 
 from .bootstrap import configure_connection
 
-SWAT_HEADER_FORMAT = "!12s256sQI"
+# Exact 12-byte nonce + 64-byte hex SHA-256 + uint64 float_count + uint32 latency_ms.
+SWAT_HEADER_FORMAT = "!12s64sQI"
+SWAT_HEADER_SIZE = struct.calcsize(SWAT_HEADER_FORMAT)
 DIR_PERMISSIONS = 0o700
 FILE_PERMISSIONS = 0o600
 
@@ -69,25 +71,35 @@ class SwatKVMapper:
             raise TypeError("source_bytes must be bytes or bytearray")
         self._ensure(len(source_bytes))
 
-        sf = arr.array("f")
         usable = len(source_bytes) - (len(source_bytes) % 4)
-        sf.frombytes(source_bytes[:usable])
+        src_floats = usable // 4
 
-        if len(sf) < self.total_src:
-            sf.extend(arr.array("f", [0.0] * (self.total_src - len(sf))))
-        elif len(sf) > self.total_src:
-            sf = sf[: self.total_src]
-
-        if (
+        same_dims = (
             self.total_src == self.total_tgt
             and self.src_L == self.tgt_L
             and self.src_H == self.tgt_H
             and self.src_D == self.tgt_D
-        ):
-            return sf.tobytes()
+        )
+        if same_dims:
+            target_bytes = self.total_tgt * 4
+            if usable == target_bytes:
+                return bytes(source_bytes[:usable])
+            if usable > target_bytes:
+                return bytes(source_bytes[:target_bytes])
+            return bytes(source_bytes[:usable]) + b"\x00" * (target_bytes - usable)
 
-        mean_val = sum(sf) / self.total_src if self.total_src > 0 else 0.0
-        return arr.array("f", [mean_val] * self.total_tgt).tobytes()
+        sf = arr.array("f")
+        sf.frombytes(source_bytes[:usable])
+        if src_floats < self.total_src:
+            sum_val = sum(sf)
+        elif src_floats > self.total_src:
+            sum_val = sum(sf[: self.total_src])
+        else:
+            sum_val = sum(sf)
+
+        mean_val = sum_val / self.total_src if self.total_src > 0 else 0.0
+        # C-level bytes repetition avoids allocating a Python list of total_tgt floats.
+        return struct.pack("<f", mean_val) * self.total_tgt
 
 
 class SwatBusController:
@@ -106,32 +118,59 @@ class SwatBusController:
             os.chmod(self.scratch_dir, DIR_PERMISSIONS)
         except OSError:
             pass
+        self._conn: Optional[sqlite3.Connection] = None
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
-        return configure_connection(conn)
+    def _get_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
+            self._conn = configure_connection(conn)
+        return self._conn
 
     def _init_db(self) -> None:
-        conn = self._connect()
-        try:
-            conn.execute(
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='swat_transfer_ledger';"
+        ).fetchone()
+        if row and row[0] and "'CONSUMED'" not in str(row[0]):
+            conn.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS swat_transfer_ledger (
+                CREATE TABLE swat_transfer_ledger_v2 (
                     transfer_id TEXT PRIMARY KEY,
                     sender_id TEXT NOT NULL,
                     receiver_id TEXT NOT NULL,
                     nonce_hash TEXT NOT NULL,
                     float_count INTEGER NOT NULL,
                     transfer_latency_ms REAL NOT NULL,
-                    status TEXT NOT NULL CHECK (status IN ('SUCCESS', 'DROPPED', 'CORRUPT')),
+                    status TEXT NOT NULL CHECK (status IN ('SUCCESS', 'CONSUMED', 'DROPPED', 'CORRUPT')),
                     created_at INTEGER NOT NULL
                 );
+                INSERT INTO swat_transfer_ledger_v2
+                SELECT transfer_id, sender_id, receiver_id, nonce_hash,
+                       float_count, transfer_latency_ms, status, created_at
+                FROM swat_transfer_ledger;
+                DROP TABLE swat_transfer_ledger;
+                ALTER TABLE swat_transfer_ledger_v2 RENAME TO swat_transfer_ledger;
                 """
             )
             conn.commit()
-        finally:
-            conn.close()
+            return
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS swat_transfer_ledger (
+                transfer_id TEXT PRIMARY KEY,
+                sender_id TEXT NOT NULL,
+                receiver_id TEXT NOT NULL,
+                nonce_hash TEXT NOT NULL,
+                float_count INTEGER NOT NULL,
+                transfer_latency_ms REAL NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('SUCCESS', 'CONSUMED', 'DROPPED', 'CORRUPT')),
+                created_at INTEGER NOT NULL
+            );
+            """
+        )
+        conn.commit()
 
     def stage_transfer(
         self,
@@ -153,30 +192,30 @@ class SwatBusController:
         header = struct.pack(
             SWAT_HEADER_FORMAT,
             nonce.encode("ascii"),
-            payload_hash.encode("ascii").ljust(256, b"\x00"),
+            payload_hash.encode("ascii"),
             mapper.total_tgt,
             int(latency_ms),
         )
-        file_path.write_bytes(header + projected)
+        fd = os.open(str(file_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_PERMISSIONS)
         try:
-            os.chmod(file_path, FILE_PERMISSIONS)
-        except OSError:
-            pass
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(header)
+                fh.write(projected)
+        except Exception:
+            file_path.unlink(missing_ok=True)
+            raise
 
-        conn = self._connect()
-        try:
-            conn.execute(
-                """
-                INSERT INTO swat_transfer_ledger (
-                    transfer_id, sender_id, receiver_id, nonce_hash,
-                    float_count, transfer_latency_ms, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'SUCCESS', ?);
-                """,
-                (transfer_id, sender_id, receiver_id, nonce, mapper.total_tgt, latency_ms, int(time.time())),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        conn = self._get_conn()
+        conn.execute(
+            """
+            INSERT INTO swat_transfer_ledger (
+                transfer_id, sender_id, receiver_id, nonce_hash,
+                float_count, transfer_latency_ms, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'SUCCESS', ?);
+            """,
+            (transfer_id, sender_id, receiver_id, nonce, mapper.total_tgt, latency_ms, int(time.time())),
+        )
+        conn.commit()
 
         return {
             "transfer_id": transfer_id,
@@ -187,15 +226,12 @@ class SwatBusController:
         }
 
     def consume_transfer(self, transfer_id: str, expected_nonce: str) -> Dict[str, Any]:
-        """Verify nonce + SHA-256 integrity, read payload, and unlink the /dev/shm file."""
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT nonce_hash, status FROM swat_transfer_ledger WHERE transfer_id = ?;",
-                (transfer_id,),
-            ).fetchone()
-        finally:
-            conn.close()
+        """Verify nonce + SHA-256 integrity, read payload, unlink file, and mark CONSUMED."""
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT nonce_hash, status FROM swat_transfer_ledger WHERE transfer_id = ?;",
+            (transfer_id,),
+        ).fetchone()
 
         if not row:
             raise SwatIntegrityError("Transfer not found in ledger")
@@ -203,38 +239,52 @@ class SwatBusController:
             raise SwatIntegrityError("Nonce mismatch")
         if row["status"] == "CORRUPT":
             raise SwatIntegrityError("Transfer marked CORRUPT")
+        if row["status"] == "CONSUMED":
+            raise SwatIntegrityError("Transfer already consumed")
 
         file_path = self.scratch_dir / f"{transfer_id}.swat"
         if not file_path.exists():
             raise SwatIntegrityError("Shared-memory transfer file missing")
 
         data = file_path.read_bytes()
-        header_size = struct.calcsize(SWAT_HEADER_FORMAT)
-        if len(data) < header_size:
+        if len(data) < SWAT_HEADER_SIZE:
             raise SwatIntegrityError("Truncated SwaT header")
 
         nonce_bytes, phash_bytes, float_count, _ = struct.unpack(
-            SWAT_HEADER_FORMAT, data[:header_size]
+            SWAT_HEADER_FORMAT, data[:SWAT_HEADER_SIZE]
         )
         header_nonce = nonce_bytes.decode("ascii", errors="replace").rstrip("\x00")
         if header_nonce != expected_nonce:
             raise SwatIntegrityError("Header nonce mismatch")
 
         expected_hash = phash_bytes.decode("ascii", errors="replace").rstrip("\x00")
-        payload = data[header_size:]
+        payload = memoryview(data)[SWAT_HEADER_SIZE:]
         actual_hash = hashlib.sha256(payload).hexdigest()
         if actual_hash != expected_hash:
             raise SwatIntegrityError("Payload SHA-256 mismatch (tamper or corruption detected)")
 
-        rf = arr.array("f")
-        rf.frombytes(payload)
-        if len(rf) != float_count:
+        if len(payload) != float_count * 4:
             raise SwatIntegrityError("Payload float count mismatch")
 
+        result_bytes = data[SWAT_HEADER_SIZE:]
         file_path.unlink(missing_ok=True)
+        conn.execute(
+            "UPDATE swat_transfer_ledger SET status = 'CONSUMED' WHERE transfer_id = ?;",
+            (transfer_id,),
+        )
+        conn.commit()
         return {
-            "payload": payload,
+            "payload": result_bytes,
             "float_count": float_count,
             "nonce": header_nonce,
             "status": "SUCCESS",
         }
+
+    def close(self) -> None:
+        """Close the persistent ledger SQLite connection."""
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
+            self._conn = None

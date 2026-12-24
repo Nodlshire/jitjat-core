@@ -26,8 +26,8 @@ from jitjat.cli import mcp_main
 from jitjat import qubo as qubo_mod
 
 
-def test_version_is_2_1_0() -> None:
-    assert __version__ == "2.1.0"
+def test_version_is_2_1_1() -> None:
+    assert __version__ == "2.1.1"
 
 
 def test_qubo_pldsb_determinism_and_priority(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -217,7 +217,7 @@ def test_jitjat_mcp_entrypoint_stdio(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert rc == 0
     lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
     assert len(lines) == 3
-    assert lines[0]["result"]["serverInfo"]["version"] == "2.1.0"
+    assert lines[0]["result"]["serverInfo"]["version"] == "2.1.1"
     assert len(lines[1]["result"]["tools"]) == 4
     stats = json.loads(lines[2]["result"]["content"][0]["text"])
     assert stats["nodes"] == 0

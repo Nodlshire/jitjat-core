@@ -79,57 +79,61 @@ class SkillTransducer:
         root_symbol = f"SKILL:{skill_name}"
         root_id = _stable_id("FAC", root_symbol)
 
-        self.engine.upsert_node(
-            node_id=root_id,
-            canonical_symbol=root_symbol,
-            spec_text=description,
-            node_type="FACULTY",
-            source_path=str(file_path),
-            ast_locator="frontmatter",
-            spec_summary=description[:240],
-            surface_aliases=f"{skill_name} {file_path.stem} {description[:120]}",
-        )
-
-        sections = _extract_markdown_sections(body)
-        created_nodes = [root_id]
-        created_edges: List[str] = []
-
-        for idx, (heading, content) in enumerate(sections):
-            upper_h = heading.upper()
-            if "INVARIANT" in upper_h or "FORBIDDEN" in upper_h or "NEVER" in upper_h or "RULE" in upper_h:
-                node_type = "INVARIANT"
-                rel_type = "ENFORCES"
-            elif "TEST" in upper_h or "VERIFY" in upper_h:
-                node_type = "TEST_GATE"
-                rel_type = "REQUIRES"
-            else:
-                node_type = "SPEC"
-                rel_type = "COMPILES_TO"
-
-            sec_symbol = f"{root_symbol}#{heading}"
-            sec_id = _stable_id(node_type[:3], sec_symbol)
-            compact_text = re.sub(r"\s+", " ", content).strip()[:600]
+        with self.engine.transaction():
             self.engine.upsert_node(
-                node_id=sec_id,
-                canonical_symbol=sec_symbol,
-                spec_text=compact_text,
-                node_type=node_type,
+                node_id=root_id,
+                canonical_symbol=root_symbol,
+                spec_text=description,
+                node_type="FACULTY",
                 source_path=str(file_path),
-                ast_locator=f"section:{idx}:{heading}",
-                spec_summary=f"{heading}: {compact_text[:180]}",
-                surface_aliases=f"{skill_name} {heading}",
+                ast_locator="frontmatter",
+                spec_summary=description[:240],
+                surface_aliases=f"{skill_name} {file_path.stem} {description[:120]}",
+                commit=False,
             )
-            edge_id = _stable_id("EDGE", f"{root_id}->{sec_id}:{rel_type}")
-            self.engine.add_hyperedge(
-                source_ids=[root_id],
-                target_ids=[sec_id],
-                relation_type=rel_type,
-                edge_id=edge_id,
-                weight_w=0.65,
-                preserve_weight_on_conflict=True,
-            )
-            created_nodes.append(sec_id)
-            created_edges.append(edge_id)
+
+            sections = _extract_markdown_sections(body)
+            created_nodes = [root_id]
+            created_edges: List[str] = []
+
+            for idx, (heading, content) in enumerate(sections):
+                upper_h = heading.upper()
+                if "INVARIANT" in upper_h or "FORBIDDEN" in upper_h or "NEVER" in upper_h or "RULE" in upper_h:
+                    node_type = "INVARIANT"
+                    rel_type = "ENFORCES"
+                elif "TEST" in upper_h or "VERIFY" in upper_h:
+                    node_type = "TEST_GATE"
+                    rel_type = "REQUIRES"
+                else:
+                    node_type = "SPEC"
+                    rel_type = "COMPILES_TO"
+
+                sec_symbol = f"{root_symbol}#{heading}"
+                sec_id = _stable_id(node_type[:3], sec_symbol)
+                compact_text = re.sub(r"\s+", " ", content).strip()[:600]
+                self.engine.upsert_node(
+                    node_id=sec_id,
+                    canonical_symbol=sec_symbol,
+                    spec_text=compact_text,
+                    node_type=node_type,
+                    source_path=str(file_path),
+                    ast_locator=f"section:{idx}:{heading}",
+                    spec_summary=f"{heading}: {compact_text[:180]}",
+                    surface_aliases=f"{skill_name} {heading}",
+                    commit=False,
+                )
+                edge_id = _stable_id("EDGE", f"{root_id}->{sec_id}:{rel_type}")
+                self.engine.add_hyperedge(
+                    source_ids=[root_id],
+                    target_ids=[sec_id],
+                    relation_type=rel_type,
+                    edge_id=edge_id,
+                    weight_w=0.65,
+                    preserve_weight_on_conflict=True,
+                    commit=False,
+                )
+                created_nodes.append(sec_id)
+                created_edges.append(edge_id)
 
         return {
             "source": str(file_path),
@@ -158,56 +162,60 @@ class SkillTransducer:
 
         nodes_count = 0
         edges_count = 0
-        for tool in tools:
-            name = str(tool.get("name") or "").strip()
-            if not name:
-                continue
-            desc = str(tool.get("description") or name).strip()
-            schema = tool.get("inputSchema") or tool.get("parameters") or {}
-            props = list((schema.get("properties") or {}).keys())
-            required = list(schema.get("required") or [])
-            sig = f"{name}({', '.join(props)})" if props else f"{name}()"
-            spec_text = f"{sig} - {desc[:300]}"
-            if required:
-                spec_text += f" [required: {', '.join(required)}]"
+        with self.engine.transaction():
+            for tool in tools:
+                name = str(tool.get("name") or "").strip()
+                if not name:
+                    continue
+                desc = str(tool.get("description") or name).strip()
+                schema = tool.get("inputSchema") or tool.get("parameters") or {}
+                props = list((schema.get("properties") or {}).keys())
+                required = list(schema.get("required") or [])
+                sig = f"{name}({', '.join(props)})" if props else f"{name}()"
+                spec_text = f"{sig} - {desc[:300]}"
+                if required:
+                    spec_text += f" [required: {', '.join(required)}]"
 
-            tool_symbol = f"TOOL:{name}"
-            tool_id = _stable_id("TOOL", tool_symbol)
-            self.engine.upsert_node(
-                node_id=tool_id,
-                canonical_symbol=tool_symbol,
-                spec_text=spec_text,
-                node_type="TOOL",
-                source_path=str(file_path),
-                ast_locator=f"tool:{name}",
-                spec_summary=spec_text[:240],
-                surface_aliases=f"{name} {' '.join(props)} {desc[:120]}",
-            )
-            nodes_count += 1
-
-            if required:
-                inv_symbol = f"INV:{name}:required"
-                inv_id = _stable_id("INV", inv_symbol)
+                tool_symbol = f"TOOL:{name}"
+                tool_id = _stable_id("TOOL", tool_symbol)
                 self.engine.upsert_node(
-                    node_id=inv_id,
-                    canonical_symbol=inv_symbol,
-                    spec_text=f"Required parameters for {name}: {', '.join(required)}",
-                    node_type="INVARIANT",
+                    node_id=tool_id,
+                    canonical_symbol=tool_symbol,
+                    spec_text=spec_text,
+                    node_type="TOOL",
                     source_path=str(file_path),
-                    ast_locator=f"tool:{name}:required",
-                    surface_aliases=f"{name} {' '.join(required)}",
-                )
-                edge_id = _stable_id("EDGE", f"{tool_id}->{inv_id}:REQUIRES")
-                self.engine.add_hyperedge(
-                    source_ids=[tool_id],
-                    target_ids=[inv_id],
-                    relation_type="REQUIRES",
-                    edge_id=edge_id,
-                    weight_w=0.75,
-                    preserve_weight_on_conflict=True,
+                    ast_locator=f"tool:{name}",
+                    spec_summary=spec_text[:240],
+                    surface_aliases=f"{name} {' '.join(props)} {desc[:120]}",
+                    commit=False,
                 )
                 nodes_count += 1
-                edges_count += 1
+
+                if required:
+                    inv_symbol = f"INV:{name}:required"
+                    inv_id = _stable_id("INV", inv_symbol)
+                    self.engine.upsert_node(
+                        node_id=inv_id,
+                        canonical_symbol=inv_symbol,
+                        spec_text=f"Required parameters for {name}: {', '.join(required)}",
+                        node_type="INVARIANT",
+                        source_path=str(file_path),
+                        ast_locator=f"tool:{name}:required",
+                        surface_aliases=f"{name} {' '.join(required)}",
+                        commit=False,
+                    )
+                    edge_id = _stable_id("EDGE", f"{tool_id}->{inv_id}:REQUIRES")
+                    self.engine.add_hyperedge(
+                        source_ids=[tool_id],
+                        target_ids=[inv_id],
+                        relation_type="REQUIRES",
+                        edge_id=edge_id,
+                        weight_w=0.75,
+                        preserve_weight_on_conflict=True,
+                        commit=False,
+                    )
+                    nodes_count += 1
+                    edges_count += 1
 
         return {
             "source": str(file_path),
@@ -231,15 +239,16 @@ class SkillTransducer:
         total_bytes = 0
         processed: List[str] = []
 
-        for f in files:
-            if f.suffix.lower() == ".md":
-                res = self.ingest_markdown(f)
-            else:
-                res = self.ingest_mcp_json(f)
-            total_nodes += res["nodes_ingested"]
-            total_edges += res["edges_ingested"]
-            total_bytes += res["raw_bytes"]
-            processed.append(str(f))
+        with self.engine.transaction():
+            for f in files:
+                if f.suffix.lower() == ".md":
+                    res = self.ingest_markdown(f)
+                else:
+                    res = self.ingest_mcp_json(f)
+                total_nodes += res["nodes_ingested"]
+                total_edges += res["edges_ingested"]
+                total_bytes += res["raw_bytes"]
+                processed.append(str(f))
 
         return {
             "files_processed": len(processed),

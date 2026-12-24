@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.1.1] - 2026-12-24
+
+### Fixed
+* **Cycle-check wildcard safety bug (`jitjat/engine.py`):** Replaced `NOT LIKE` with `INSTR(...) = 0` in the SQL CTE so underscores (`_`) and `%` in `INHIBITS_*` node IDs never silently drop active safety guardrails.
+* **In-memory DB initialization (`jitjat/bootstrap.py`, `jitjat/engine.py`):** Added `init_schema_on_connection()` so `JitJatEngine(":memory:")` initializes its own live database instead of discarding an ephemeral one.
+* **FTS5 `bm25()` column weight shift (`jitjat/engine.py`):** Corrected weights to `(0.0, 10.0, 5.0, 1.0)` so `UNINDEXED node_id` gets `0.0` instead of `10.0`.
+* **Batch upsert duplication (`jitjat/engine.py`):** Switched `batch_insert_nodes` to `ON CONFLICT(node_id) DO UPDATE`, eliminating duplicate FTS5 rows while supporting `surface_aliases` and all v2.1.0 bi-temporal/FadeMem columns.
+* **Plasticity accounting & graph sync (`jitjat/plasticity.py`):** Decremented `ltp_micro_units` on `ERR_LOGIC_ASSERT`, quarantined recovered `INHIBITS-*` nodes when polarity returns to `1`, and synced incident `synaptic_hypergraph_edges` plus `INHIBITS` edges.
+* **Traversal, capsule budgeting, MCP & SwaT fixes:** Fixed `seed_node_id` polarity, avoided unaggregated `relation_type` under `GROUP BY`, stopped pre-truncating at `limit=8` before QUBO packing, included `[FORBIDDEN: ]` prefix length in token budgeting, stopped `latency_ms` after formatting, returned JSON-RPC `-32600` on missing `id`, and marked `swat_transfer_ledger.status = 'CONSUMED'`.
+
+### Changed (Performance & Cleanup)
+* **External-content FTS5 synced by integer `rowid` + triggers (`jitjat/bootstrap.py`):** Eliminated O(N) full-table scans on FTS5 delete/upsert (304x faster at 10k nodes).
+* **Pinned SQLite join order (`jitjat/engine.py`):** Used `CROSS JOIN` in `traverse_hypergraph_sql` to stop `GROUP BY n.node_id` from scanning the full nodes table (240.3x faster 2-node walk at 20k nodes).
+* **AND-first FTS5 seed lookup with OR fallback (`jitjat/engine.py`).**
+* **Global-visited BFS over `data_version`-guarded adjacency cache (`jitjat/engine.py`):** Eliminated diamond-DAG exponential path explosion and repeated SQL sorting.
+* **Single-transaction ingest (`jitjat/transducer.py`), cached plasticity connections (`jitjat/plasticity.py`), persistent MCP & bridge engines (`jitjat/cli.py`, `jitjat/bridges.py`).**
+* **Removed dead/pointless code:** Dropped dead `_build_bow_vectors`, removed `/dev/shm` JSON write/read/unlink round-trip inside `ElasticJitJatCortex.tier3_hydrate_capsule` (with `0o600` on mounted files), trimmed `SWAT_HEADER_FORMAT` to `!12s64sQI`, avoided full `array('f')` copies in `SwatBus`, cached token sets and BoW vectors, and allocated `dtype=np.float32` directly in `rng.standard_normal`.
+
 ## [2.1.0] - 2026-12-24
 
 ### Added
